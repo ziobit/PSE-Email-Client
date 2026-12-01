@@ -1,6 +1,6 @@
 <?php
 /*
- * PSE Email (PSE), release v2.18.10
+ * PSE Email (PSE), release v2.18.12
  * Single-file PHP email client with IMAP/SMTP and Google OAuth2/Gmail API accounts.
  * Includes EML/TXT/Word/PDF/image exports, read-time contact suggestions and lazy attachments.
  *
@@ -16,7 +16,7 @@
 declare(strict_types=1);
 
 const PSE_NAME = 'PSE Email';
-const PSE_VERSION = '2.18.11';
+const PSE_VERSION = '2.18.12';
 const PSE_DATA_DIR = __DIR__ . '/pse_data';
 const PSE_SETTINGS_FILE = PSE_DATA_DIR . '/settings.json';
 const PSE_CONTACTS_FILE = PSE_DATA_DIR . '/contacts.json';
@@ -6406,7 +6406,8 @@ function pseCollectParts(
   $isAttachment = $filename !== '' || $disposition === 'attachment';
   $isInline = $disposition === 'inline' || !empty($part->id);
 
-  if (!empty($part->parts) && is_array($part->parts)) {
+  // An attached email is one downloadable part. Its body belongs to that email.
+  if (!($type === 'message' && $isAttachment) && !empty($part->parts) && is_array($part->parts)) {
     foreach ($part->parts as $index => $child) {
       $childNo = $partNo === '' ? (string)($index + 1) : $partNo . '.' . ($index + 1);
       pseCollectParts($imap, $uid, $child, $childNo, $out, $loadText);
@@ -8142,6 +8143,493 @@ function pseEncodeHeader(string $text): string
     return mb_encode_mimeheader($text, 'UTF-8', 'B', "\r\n");
   }
   return '=?UTF-8?B?' . base64_encode($text) . '?=';
+}
+
+// Minimal read-only MS-CFB reader for the storages and streams used by MS-OXMSG.
+final class PseMsgStorage
+{
+  private const END = 0xfffffffe;
+  private const FREE = 0xffffffff;
+  private $file, $sectorSize, $sectorCount, $directory, $miniFat, $miniStream;
+  private $fat = [];
+  private $usedSectors, $usedMiniSectors;
+  private $visitedStorages = [];
+
+  public static function uint(string $bytes, int $offset): int
+  {
+    return unpack('V', $bytes, $offset)[1];
+  }
+
+  private static function check(bool $ok): void
+  {
+    if (!$ok) throw new RuntimeException('The Outlook MSG file is incomplete or has an invalid storage structure.');
+  }
+
+  public function __construct(string $file)
+  {
+    if (PHP_INT_SIZE < 8) throw new RuntimeException('MSG import requires 64-bit PHP.');
+    if (strlen($file) < 512 || substr($file, 0, 8) !== hex2bin('d0cf11e0a1b11ae1')) {
+      throw new RuntimeException('Choose an Outlook email saved in .msg format.');
+    }
+    $this->file = $file;
+    $version = unpack('v', $file, 26)[1];
+    $shift = unpack('v', $file, 30)[1];
+    self::check(($version === 3 && $shift === 9) || ($version === 4 && $shift === 12));
+    self::check(substr($file, 28, 2) === "\xfe\xff" && unpack('v', $file, 32)[1] === 6 && self::uint($file, 56) === 4096);
+    $this->sectorSize = 1 << $shift;
+    $this->sectorCount = intdiv(strlen($file), $this->sectorSize) - 1;
+    self::check($this->sectorCount >= 1 && strlen($file) <= PSE_MAX_ATTACHMENT_BYTES && strlen($file) % $this->sectorSize === 0);
+    $this->usedSectors = str_repeat("\0", $this->sectorCount);
+    $this->usedMiniSectors = '';
+    $count = self::uint($file, 44);
+    self::check($count > 0 && $count <= $this->sectorCount);
+    $difat = substr($file, 76, 109 * 4);
+    $next = self::uint($file, 68);
+    $remaining = self::uint($file, 72);
+    $seen = [];
+    // Each DIFAT extension contains a sector list followed by the next extension.
+    while (true) {
+      foreach (unpack('V*', $difat) as $sector) {
+        if ($sector === self::FREE) continue;
+        self::check(count($this->fat) < $count && $sector < $this->sectorCount && !isset($seen[$sector]));
+        $seen[$sector] = true;
+        $this->fat[] = $sector;
+      }
+      if (!$remaining) break;
+      self::check($next < $this->sectorCount && !isset($seen[$next]));
+      $seen[$next] = true;
+      $offset = ($next + 1) * $this->sectorSize;
+      $difat = substr($file, $offset, $this->sectorSize - 4);
+      $next = self::uint($file, $offset + $this->sectorSize - 4);
+      $remaining--;
+    }
+    self::check(count($this->fat) === $count);
+    foreach ($seen as $id => $_) $this->usedSectors[$id] = "\1";
+    $this->directory = $this->chain(self::uint($file, 48), null, false, 4194304);
+    self::check(strlen($this->directory) >= 128 && ord($this->directory[66]) === 5);
+    $miniCount = self::uint($file, 64);
+    self::check($miniCount <= $this->sectorCount);
+    $this->miniFat = $this->chain(self::uint($file, 60), $miniCount * $this->sectorSize);
+    $this->miniStream = $this->chain(self::uint($this->directory, 116), $this->size(0));
+    $this->usedMiniSectors = str_repeat("\0", intdiv(strlen($this->miniStream) + 63, 64));
+  }
+
+  private function size(int $entry): int
+  {
+    // Older 512-byte-sector writers left the high size DWORD uninitialized.
+    self::check($this->sectorSize === 512 || self::uint($this->directory, $entry * 128 + 124) === 0);
+    return self::uint($this->directory, $entry * 128 + 120);
+  }
+
+  private function chain(int $sector, ?int $size, bool $mini = false, int $limit = PSE_MAX_ATTACHMENT_BYTES): string
+  {
+    self::check($size === null || $size <= $limit);
+    if ($size === 0) return '';
+    $unit = $mini ? 64 : $this->sectorSize;
+    $bytes = '';
+    while ($sector !== self::END) {
+      self::check(strlen($bytes) < ($size ?? $limit));
+      if ($mini) {
+        self::check(($sector + 1) * 64 <= strlen($this->miniStream) && ($sector + 1) * 4 <= strlen($this->miniFat));
+        self::check($this->usedMiniSectors[$sector] === "\0");
+        $this->usedMiniSectors[$sector] = "\1";
+        $bytes .= substr($this->miniStream, $sector * 64, 64);
+        $sector = self::uint($this->miniFat, $sector * 4);
+      } else {
+        $fatIndex = intdiv($sector * 4, $unit);
+        self::check($sector < $this->sectorCount && isset($this->fat[$fatIndex]));
+        self::check($this->usedSectors[$sector] === "\0");
+        $this->usedSectors[$sector] = "\1";
+        $bytes .= substr($this->file, ($sector + 1) * $unit, $unit);
+        $sector = self::uint($this->file, ($this->fat[$fatIndex] + 1) * $unit + ($sector * 4) % $unit);
+      }
+    }
+    self::check($size === null || strlen($bytes) >= $size);
+    return $size === null ? $bytes : substr($bytes, 0, $size);
+  }
+
+  public function children(int $entry): array
+  {
+    self::check(!isset($this->visitedStorages[$entry]) && in_array(ord($this->directory[$entry * 128 + 66]), [1, 5], true));
+    $this->visitedStorages[$entry] = true;
+    $result = [];
+    $seen = [];
+    $stack = [self::uint($this->directory, $entry * 128 + 76)];
+    while ($stack) {
+      $id = array_pop($stack);
+      if ($id === self::FREE) continue;
+      $offset = $id * 128;
+      self::check($id !== 0 && $offset + 128 <= strlen($this->directory) && !isset($seen[$id]) && count($seen) < 4096);
+      $seen[$id] = true;
+      $length = unpack('v', $this->directory, $offset + 64)[1];
+      self::check($length >= 2 && $length <= 64 && $length % 2 === 0);
+      // MSG system storage names are ASCII encoded as UTF-16LE.
+      $name = strtolower(substr($this->directory, $offset, $length - 2));
+      if (preg_match('/^(?:[\x20-\x7e]\x00)+$/D', $name)) {
+        $name = str_replace("\0", '', $name);
+        self::check(!isset($result[$name]));
+        $result[$name] = $id;
+      }
+      $stack[] = self::uint($this->directory, $offset + 68);
+      $stack[] = self::uint($this->directory, $offset + 72);
+    }
+    return $result;
+  }
+
+  public function stream(array $children, string $name): ?string
+  {
+    if (!isset($children[$name])) return null;
+    $id = $children[$name];
+    self::check(ord($this->directory[$id * 128 + 66]) === 2);
+    $size = $this->size($id);
+    return $this->chain(self::uint($this->directory, $id * 128 + 116), $size, $size < 4096);
+  }
+}
+
+function pseMsgCharset(int $page): string
+{
+  $known = [0 => 'Windows-1252', 1200 => 'UTF-16LE', 1201 => 'UTF-16BE', 20127 => 'ASCII',
+    20866 => 'KOI8-R', 21866 => 'KOI8-U', 50220 => 'ISO-2022-JP', 51932 => 'EUC-JP',
+    51949 => 'EUC-KR', 54936 => 'GB18030', 65001 => 'UTF-8'];
+  if ($page >= 1250 && $page <= 1258) return 'Windows-' . $page;
+  if ($page >= 28591 && $page <= 28606) return 'ISO-8859-' . ($page - 28590);
+  return $known[$page] ?? ('CP' . $page);
+}
+
+function pseMsgText(string $bytes, string $charset): string
+{
+  if ($bytes === '') return '';
+  if ($charset === 'UTF-16LE' && preg_match('/^(?:[\x00-\x7f]\x00)*+$/D', $bytes)) {
+    return str_replace("\0", '', $bytes);
+  }
+  if ($charset !== 'UTF-16LE' && $charset !== 'UTF-16BE' && !preg_match('/[^\x00-\x7f]/', $bytes) && strpos($bytes, "\x1b") === false) {
+    return rtrim($bytes, "\0");
+  }
+  if ($charset === 'UTF-8' && preg_match('//u', $bytes)) return rtrim($bytes, "\0");
+  // PHP 7 reports unsupported encodings as warnings. PHP 8 mbstring throws ValueError.
+  set_error_handler(static function () { return true; });
+  try {
+    if (function_exists('iconv')) {
+      $text = iconv($charset, 'UTF-8', $bytes);
+      if (is_string($text)) return rtrim($text, "\0");
+    }
+    if (function_exists('mb_check_encoding') && mb_check_encoding($bytes, $charset)) {
+      $text = mb_convert_encoding($bytes, 'UTF-8', $charset);
+      if (is_string($text)) return rtrim($text, "\0");
+    }
+  } catch (ValueError $error) {
+    // Report the encoding with the MSG-specific error below.
+  } finally {
+    restore_error_handler();
+  }
+  throw new RuntimeException('Cannot decode MSG text in ' . $charset . '. This encoding requires PHP iconv or mbstring and valid text.');
+}
+
+function pseMsgConvert(string $file): array
+{
+  return pseMsgMessage(new PseMsgStorage($file), 0, hash('sha256', $file), 0, 1252);
+}
+
+function pseMsgMessage(PseMsgStorage $storage, int $entryId, string $hash, int $depth, int $parentPage): array
+{
+  if ($depth > 8) throw new RuntimeException('This MSG contains more than eight nested email attachments.');
+  $root = $storage->children($entryId);
+  $props = $storage->stream($root, '__properties_version1.0');
+  if ($props === null) throw new RuntimeException('This compound file is not an Outlook MSG email.');
+  $fixed = static function (string $props, int $header): array {
+    if (strlen($props) < $header || (strlen($props) - $header) % 16 !== 0) throw new RuntimeException('Invalid MSG property table.');
+    $result = [];
+    for ($offset = $header; $offset < strlen($props); $offset += 16) {
+      $tag = PseMsgStorage::uint($props, $offset);
+      if (in_array($tag, [0x3ffd0003, 0x3fde0003, 0x3ff10003, 0x0c150003, 0x37050003, 0x00390040, 0x0e060040, 0x0e070003], true)) {
+        $result[$tag] = substr($props, $offset + 8, 8);
+      }
+    }
+    return $result;
+  };
+  $values = $fixed($props, $depth ? 24 : 32);
+  $number = static function (array $values, int $tag, int $fallback = 0): int {
+    return isset($values[$tag]) ? PseMsgStorage::uint($values[$tag], 0) : $fallback;
+  };
+  // Internet code page describes the HTML/transport body. ANSI MAPI strings
+  // use the message code page or the Windows code page for the message locale.
+  $locale = $number($values, 0x3ff10003);
+  $localePages = [1041 => 932, 1042 => 949, 2052 => 936, 1028 => 950, 1049 => 1251,
+    1045 => 1250, 1029 => 1250, 1054 => 874, 1032 => 1253, 1055 => 1254, 1037 => 1255];
+  $page = $number($values, 0x3ffd0003, $localePages[$locale] ?? $parentPage);
+  $charset = pseMsgCharset($page);
+  $string = static function (array $fields, string $tag) use ($storage, $charset): string {
+    $key = '__substg1.0_' . $tag;
+    $unicode = $storage->stream($fields, $key . '001f');
+    return $unicode !== null ? pseMsgText($unicode, 'UTF-16LE') : pseMsgText($storage->stream($fields, $key . '001e') ?? '', $charset);
+  };
+  $class = $string($root, '001a');
+  if (!preg_match('/^IPM\.Note(?:\.|$)/i', $class) || preg_match('/^IPM\.Note\.(?:SMIME|Secure|rpmsg)(?:\.|$)/i', $class)) {
+    throw new RuntimeException('Import MSG supports ordinary Outlook email. This item is protected or is a different Outlook item type.');
+  }
+
+  $clean = static function (string $text): string {
+    return trim(preg_replace('/[\x00-\x1f\x7f]+/', ' ', $text));
+  };
+  // Only carry message metadata. Transport and original MIME structure describe the old message.
+  $headers = [];
+  $sourceHeaders = $string($root, '007d');
+  if (strlen($sourceHeaders) > 262144) throw new RuntimeException('The MSG transport headers exceed 256 KB.');
+  foreach (preg_split('/\r\n|\n|\r/', preg_replace('/(?:\r\n|\n|\r)[ \t]+/', ' ', $sourceHeaders)) as $line) {
+    if ($line === '') break;
+    if (preg_match('/^(From|Sender|To|Cc|Bcc|Reply-To|Subject|Message-ID|In-Reply-To|References|Date):\s*(.+)$/i', $line, $m)) {
+      $key = strtolower($m[1]);
+      if (!isset($headers[$key])) $headers[$key] = $clean($m[2]);
+    }
+  }
+  $address = static function (string $name, string ...$addresses) use ($clean): string {
+    $name = $clean($name);
+    if (strlen($name) > 4096) throw new RuntimeException('The MSG contains an excessively long display name.');
+    foreach ($addresses as $email) {
+      if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        return $name === '' || $name === $email ? $email : pseEncodeHeader($name) . ' <' . $email . '>';
+      }
+    }
+    // Preserve display-only Exchange recipients as an empty address group.
+    return $name === '' ? '' : '"' . addcslashes($name, '"\\') . '":;';
+  };
+  if (empty($headers['from'])) {
+    $headers['from'] = $address($string($root, '0042'), $string($root, '5d02'), $string($root, '0065'))
+      ?: $address($string($root, '0c1a'), $string($root, '5d01'), $string($root, '0c1f'));
+  }
+  $recipients = ['to' => [], 'cc' => [], 'bcc' => []];
+  $attachments = [];
+  foreach ($root as $name => $entry) {
+    if (preg_match('/^__recip_version1\.0_#[0-9a-f]{8}$/', $name)) {
+      $fields = $storage->children($entry);
+      $recipient = $fixed($storage->stream($fields, '__properties_version1.0') ?? '', 8);
+      $kind = [1 => 'to', 2 => 'cc', 3 => 'bcc'][$number($recipient, 0x0c150003)] ?? null;
+      if ($kind !== null && empty($headers[$kind])) {
+        $value = $address($string($fields, '3001'), $string($fields, '39fe'), $string($fields, '3003'));
+        if ($value !== '') $recipients[$kind][] = $value;
+      }
+    } elseif (preg_match('/^__attach_version1\.0_#[0-9a-f]{8}$/', $name)) {
+      $fields = $storage->children($entry);
+      $attachment = $fixed($storage->stream($fields, '__properties_version1.0') ?? '', 8);
+      $method = $number($attachment, 0x37050003, 1);
+      if (!(($method === 1 && isset($fields['__substg1.0_37010102'])) ||
+          ($method === 5 && isset($fields['__substg1.0_3701000d'])))) {
+        throw new RuntimeException('This MSG contains an unsupported OLE object or linked attachment. Import stopped to avoid losing it.');
+      }
+      $attachments[$name] = $fields;
+    }
+  }
+  foreach ($recipients as $kind => $list) {
+    if (!$list && empty($headers[$kind])) {
+      $label = $string($root, ['to' => '0e04', 'cc' => '0e03', 'bcc' => '0e02'][$kind]);
+      if ($label !== '') $list[] = $address($label, $label);
+    }
+    if ($list) $headers[$kind] = implode(",\r\n ", $list);
+  }
+  $subject = $clean($string($root, '0037'));
+  if (strlen($subject) > 65536) throw new RuntimeException('The MSG subject exceeds 64 KB.');
+  if ($subject !== '') $headers['subject'] = pseEncodeHeader($subject);
+  $timestamp = !empty($headers['date']) ? strtotime($headers['date']) : false;
+  if ($timestamp === false) {
+    $time = $values[0x00390040] ?? $values[0x0e060040] ?? '';
+    if ($time !== '') {
+      $timestamp = (int)floor((PseMsgStorage::uint($time, 4) * 4294967296.0 + PseMsgStorage::uint($time, 0)) / 10000000 - 11644473600);
+    }
+  }
+  if ($timestamp === false || $timestamp < -11644473600 || $timestamp > 253402300799) $timestamp = time();
+  $headers['date'] = gmdate(DATE_RFC2822, $timestamp);
+  if (empty($headers['message-id'])) {
+    $id = $clean($string($root, '1035'));
+    $headers['message-id'] = preg_match('/^<[^<>\s]+@[^<>\s]+>$/D', $id) ? $id : '<' . $hash . '.' . $entryId . '@msg.pse.local>';
+  }
+
+  $text = $string($root, '1000');
+  $html = $storage->stream($root, '__substg1.0_10130102');
+  $htmlCharset = pseMsgCharset($number($values, 0x3fde0003, $page));
+  if ($html === null) {
+    $html = $string($root, '1013');
+    $htmlCharset = 'UTF-8';
+  } elseif (substr($html, 0, 3) === "\xef\xbb\xbf") {
+    $htmlCharset = 'UTF-8';
+  } elseif (substr($html, 0, 2) === "\xff\xfe") {
+    $htmlCharset = 'UTF-16LE';
+  } elseif (substr($html, 0, 2) === "\xfe\xff") {
+    $htmlCharset = 'UTF-16BE';
+  } elseif (preg_match('/<meta\b[^>]*charset\s*=\s*["\']?([a-z0-9._-]+)/i', substr($html, 0, 4096), $m)) {
+    $htmlCharset = $m[1];
+  }
+  if ($text === '' && $html === '' && isset($root['__substg1.0_10090102'])) {
+    throw new RuntimeException('This MSG only contains a compressed RTF body. Save it as HTML or plain-text email in Outlook and retry.');
+  }
+  $mixed = 'pse_msg_' . bin2hex(random_bytes(12));
+  $alternative = 'pse_alt_' . bin2hex(random_bytes(12));
+  $raw = '';
+  foreach ($headers as $key => $value) {
+    if ($value !== '') $raw .= wordwrap($key . ': ' . $value, 78, "\r\n ", false) . "\r\n";
+  }
+  $raw .= "MIME-Version: 1.0\r\n";
+  if ($attachments) $raw .= "Content-Type: multipart/mixed; boundary=\"$mixed\"\r\n\r\n--$mixed\r\n";
+  $bodyPart = static function (string $type, string $bytes): string {
+    return "Content-Type: $type\r\nContent-Transfer-Encoding: base64\r\n\r\n" . chunk_split(base64_encode($bytes));
+  };
+  if ($text !== '' && $html !== '') {
+    $raw .= "Content-Type: multipart/alternative; boundary=\"$alternative\"\r\n\r\n--$alternative\r\n";
+    $raw .= $bodyPart('text/plain; charset=UTF-8', $text) . "--$alternative\r\n";
+    $raw .= $bodyPart('text/html; charset=' . $htmlCharset, $html) . "--$alternative--\r\n";
+  } else {
+    $raw .= $html === '' ? $bodyPart('text/plain; charset=UTF-8', $text) : $bodyPart('text/html; charset=' . $htmlCharset, $html);
+  }
+  ksort($attachments);
+  foreach ($attachments as $fields) {
+    $nested = isset($fields['__substg1.0_3701000d']);
+    $filename = $clean($string($fields, '3707') ?: $string($fields, '3704') ?: $string($fields, '3001') ?: ($nested ? 'attached-email' : 'attachment.bin'));
+    $filename = basename(str_replace('\\', '/', $filename)) ?: 'attachment.bin';
+    if (strlen($filename) > 512) throw new RuntimeException('An attachment filename in this MSG exceeds 512 bytes.');
+    $mime = $string($fields, '370e');
+    if (!preg_match('~^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$~iD', $mime)) $mime = 'application/octet-stream';
+    if ($nested) {
+      $mime = 'message/rfc822';
+      $filename = preg_replace('/\.msg$/i', '', $filename) . '.eml';
+    }
+    $cid = trim($string($fields, '3712'), '<>');
+    $inline = preg_match('/^[^<>\x00-\x20\x7f]{1,240}$/D', $cid);
+    $nonAsciiName = preg_match('/[^\x20-\x7e]/', $filename);
+    $quotedName = addcslashes($nonAsciiName ? pseEncodeHeader($filename) : $filename, '"\\');
+    $raw .= "--$mixed\r\nContent-Type: $mime;\r\n name=\"$quotedName\"\r\n";
+    if ($inline) $raw .= "Content-ID: <$cid>\r\n";
+    $parameter = $nonAsciiName ? "filename*=UTF-8''" . rawurlencode($filename) : 'filename="' . addcslashes($filename, '"\\') . '"';
+    $raw .= 'Content-Disposition: ' . ($inline ? 'inline' : 'attachment') . ";\r\n $parameter\r\n";
+    if ($nested) {
+      $child = pseMsgMessage($storage, $fields['__substg1.0_3701000d'], $hash, $depth + 1, $page);
+      $raw .= "Content-Transfer-Encoding: 8bit\r\n\r\n" . $child['raw'] . "\r\n";
+      unset($child);
+    } else {
+      $raw .= "Content-Transfer-Encoding: base64\r\n\r\n" . chunk_split(base64_encode($storage->stream($fields, '__substg1.0_37010102')));
+    }
+  }
+  if ($attachments) $raw .= "--$mixed--\r\n";
+  return ['raw' => $raw, 'timestamp' => $timestamp, 'seen' => (bool)($number($values, 0x0e070003, 1) & 1)];
+}
+
+function pseImportedImapUid($imap, int $firstUid, string $marker): string
+{
+  // PHP's IMAP APPEND returns a boolean. Verify the unique marker on the new
+  // headers so a concurrent delivery or an older copy with the same Message-ID
+  // cannot be mistaken for this import.
+  if (!imap_ping($imap)) return '';
+  for ($sequence = (int)imap_num_msg($imap); $sequence > 0; $sequence--) {
+    $uid = (int)imap_uid($imap, $sequence);
+    if ($uid === 0) continue;
+    if ($uid < $firstUid) break;
+    $header = imap_fetchheader($imap, $uid, FT_UID);
+    if (is_string($header) && preg_match('/^X-PSE-Import-ID:[ \t]*' . preg_quote($marker, '/') . '[ \t]*\r?$/mi', $header)) {
+      return (string)$uid;
+    }
+  }
+  return '';
+}
+
+function pseAppendImportedMsg(array $settings, array $message): array
+{
+  if (pseIsGmailAccount($settings)) {
+    $labels = $message['seen'] ? ['INBOX'] : ['INBOX', 'UNREAD'];
+    $inserted = pseGoogleApi($settings, 'POST', 'messages', ['internalDateSource' => 'dateHeader'], [
+      'raw' => pseBase64UrlEncode($message['raw']), 'labelIds' => $labels
+    ]);
+    return ['uid' => (string)($inserted['id'] ?? '')];
+  }
+  $imap = pseOpenImap($settings, 'INBOX');
+  try {
+    $count = (int)imap_num_msg($imap);
+    $firstUid = $count > 0 ? (int)imap_uid($imap, $count) + 1 : 1;
+    $marker = bin2hex(random_bytes(16));
+    $raw = 'X-PSE-Import-ID: ' . $marker . "\r\n" . $message['raw'];
+    $ok = imap_append($imap, pseImapBase($settings) . 'INBOX', $raw,
+      $message['seen'] ? '\\Seen' : '', gmdate('d-M-Y H:i:s O', $message['timestamp']));
+    if (!$ok) throw new RuntimeException('Could not import the MSG into Inbox. ' . (imap_last_error() ?: 'The mail server declined the import.'));
+    // Save the lookup information even if the server hasn't exposed the UID yet.
+    $saved = ['uid' => '', 'firstUid' => $firstUid, 'marker' => $marker];
+    try {
+      $saved['uid'] = pseImportedImapUid($imap, $firstUid, $marker);
+    } catch (Throwable $error) {
+      error_log('PSE: MSG saved, UID lookup deferred: ' . $error->getMessage());
+    }
+    return $saved;
+  } finally {
+    imap_close($imap);
+  }
+}
+
+function pseImportMsg(array $settings, array $data): string
+{
+  if (empty($data['accountId']) || $data['accountId'] !== $settings['account_id']) {
+    throw new RuntimeException('The active email account changed. Open Import MSG again.');
+  }
+  $operation = (string)($data['operation'] ?? '');
+  if (!preg_match('/^[0-9a-f]{32}$/D', $operation)) throw new RuntimeException('Invalid MSG import request.');
+  pseEnsureStorage();
+  // Keep a short-lived per-operation receipt under the normal upload expiry policy.
+  $dir = PSE_UPLOAD_DIR . '/msg-' . hash('sha256', $settings['account_id'] . ':' . $operation);
+  pseEnsureDirectory($dir);
+  $lock = fopen($dir . '/import.lock', 'c+');
+  if (!$lock) throw new RuntimeException('Could not prepare the MSG import.');
+  try {
+    if (!flock($lock, LOCK_EX)) throw new RuntimeException('Could not lock this MSG import.');
+    $receipt = $dir . '/receipt.json';
+    if (is_file($receipt)) {
+      $saved = pseReadJson($receipt);
+      if (empty($saved['done'])) throw new RuntimeException('The previous import may have reached the mailbox. Check Inbox before importing this file again.');
+      if (empty($saved['uid']) && !empty($saved['marker']) && !pseIsGmailAccount($settings)) {
+        $imap = pseOpenImap($settings, 'INBOX');
+        try {
+          $saved['uid'] = pseImportedImapUid($imap, (int)$saved['firstUid'], $saved['marker']);
+          if ($saved['uid'] !== '') pseWriteJson($receipt, $saved);
+        } finally {
+          imap_close($imap);
+        }
+      }
+      return (string)($saved['uid'] ?? '');
+    }
+    $uploadId = (string)($data['uploadId'] ?? '');
+    if ($uploadId !== '') {
+      $manifest = pseAttachmentUploadManifest($settings, $uploadId, true);
+      $bytes = '';
+      $staging = pseAttachmentUploadDirectory($uploadId);
+      for ($i = 0; $i < $manifest['totalChunks']; $i++) {
+        $chunk = file_get_contents($staging . '/' . sprintf('%06d.part', $i));
+        if ($chunk === false) throw new RuntimeException('Could not read the uploaded MSG. Choose the file again.');
+        $bytes .= $chunk;
+      }
+      if (!hash_equals($manifest['sha256'], hash('sha256', $bytes))) throw new RuntimeException('The uploaded MSG is incomplete.');
+    } else {
+      $upload = $_FILES['msg'] ?? [];
+      if (($upload['error'] ?? null) !== UPLOAD_ERR_OK || !is_uploaded_file($upload['tmp_name'])) {
+        throw new RuntimeException('The MSG upload failed. Check the PHP upload size limit or use HTTPS for chunked uploads.');
+      }
+      if ($upload['size'] > PSE_MAX_ATTACHMENT_BYTES) throw new RuntimeException('MSG files are limited to 15 MB.');
+      $bytes = file_get_contents($upload['tmp_name']);
+      if ($bytes === false) throw new RuntimeException('Could not read the uploaded MSG.');
+    }
+    $message = pseMsgConvert($bytes);
+    unset($bytes);
+    pseWriteJson($receipt, ['done' => false]);
+    $saved = pseAppendImportedMsg($settings, $message);
+    unset($message);
+    // Once the provider accepted the mail, a local cache failure must not prompt a re-import.
+    try {
+      pseWriteJson($receipt, ['done' => true] + $saved);
+      pseMailCacheInvalidateFolderLists($settings, 'INBOX');
+      if (pseIsGmailAccount($settings)) pseMailCacheInvalidateFolderLists($settings, 'ALL');
+      pseGmailHistoryRemoveFile(pseMailCacheFoldersFile($settings));
+    } catch (Throwable $error) {
+      error_log('PSE: MSG imported, local bookkeeping failed: ' . $error->getMessage());
+    }
+    return $saved['uid'];
+  } finally {
+    if (isset($staging)) pseDeleteDirectoryTree($staging);
+    flock($lock, LOCK_UN);
+    fclose($lock);
+  }
 }
 
 function pseNormalizeRecipients($value): array
@@ -10741,7 +11229,7 @@ function pseApplyClientAppearanceSettings(array $settings, $raw): array
 /* PSE_EMBEDDED_CHANGELOG_START */
 function pseBundledChangelogText(): string
 {
-  return base64_decode('IyBQU0UgRW1haWwgQ2xpZW50IGNoYW5nZWxvZwoKUmVsZWFzZSBub3RlcyBhcmUgc2hvd24gd2hlbiBjaGVja2luZyBmb3IgYW4gdXBkYXRlIGFuZCBhZnRlciBhbiB1cGRhdGUgaXMgaW5zdGFsbGVkLiBEYXRlcyBpbiBhdXRvbWF0aWNhbGx5IHJlY29yZGVkIG1lcmdlIGVudHJpZXMgdXNlIFVUQy4gVGhlIHJlcG9zaXRvcnkga2VlcHMgdGhlIGNvbXBsZXRlIGhpc3Rvcnk7IHRoZSBzaW5nbGUgUEhQIGZpbGUgYnVuZGxlcyB0aGUgbGF0ZXN0IG5vdGVzIGZvciBvZmZsaW5lIHVzZS4KCiMjIDIuMTguMTEgKDIwMjYtMTAtMTIpCgotIEVhY2ggYWNjb3VudCB1bmRlciBTcGFjZSB1c2VkIGhhcyBhIENsZWFuIGJ1dHRvbi4gQWNjb3VudCBjbGVhbnVwIHByZXZpZXdzIGVtYWlsIGxhcmdlciB0aGFuIDEsIDUsIDEwLCAyMCBvciA1MCBNQiwgb3IgYSBjdXN0b20gc2l6ZSwgYWNyb3NzIGFsbCBmb2xkZXJzIGluY2x1ZGluZyBTcGFtIGFuZCBUcmFzaC4KLSBBbnkgZGF0ZSBpcyB0aGUgZGVmYXVsdC4gQ2hvb3NlIG9sZGVyIHRoYW4gMSwgMyBvciA2IG1vbnRocywgb3IgMSwgMiwgMyBvciA1IHllYXJzLCBvciBhbiBpbmNsdXNpdmUgY3VzdG9tIGRhdGUgcmFuZ2Ugd2l0aCBlaXRoZXIgZW5kcG9pbnQgb3B0aW9uYWwuIERhdGVzIGZvbGxvdyB0aGUgc2VsZWN0ZWQgYWNjb3VudCB0aW1lem9uZS4KLSBTZWxlY3QgaW5kaXZpZHVhbCBtZXNzYWdlcywgdGhlIGN1cnJlbnQgcHJldmlldyBwYWdlIG9yIGFsbCBtYXRjaGluZyBtZXNzYWdlcy4gRGVsZXRpb24gYWx3YXlzIHJlcXVpcmVzIGBZRVMgREVMRVRFIFNFTEVDVEVEYDsgbWVzc2FnZXMgYWxyZWFkeSBpbiBUcmFzaCwgb3IgYW4gSU1BUCBhY2NvdW50IHdpdGhvdXQgVHJhc2gsIGFyZSBjbGVhcmx5IG1hcmtlZCBmb3IgcGVybWFuZW50IGRlbGV0aW9uLiBPdGhlciBtZXNzYWdlcyBtb3ZlIHRvIFRyYXNoLCB3aGljaCBkb2VzIG5vdCBpbW1lZGlhdGVseSBmcmVlIG1haWxib3ggcXVvdGEuCi0gU2VhcmNoIGFuZCBkZWxldGlvbiBydW4gaW4gY2FuY2VsbGFibGUgYmF0Y2hlcy4gU2VydmVyIHNuYXBzaG90cyBrZWVwIGFjY291bnRzLCBtZXNzYWdlIGlkZW50aWZpZXJzIGFuZCB0aGUgY29uZmlybWVkIHNlbGVjdGlvbiBpc29sYXRlZDsgcmV0cmllcyByZXN1bWUgdGhhdCBzYW1lIHNlbGVjdGlvbi4gRGVwbG95bWVudCBzdGlsbCByZXF1aXJlcyBvbmx5IGBpbmRleC5waHBgLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0xMjogWyMxMV0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvMTEpIOKAlCBSZWxlYXNlIDJcLjE4XC4xMTogY2xlYW4gYWNjb3VudHMgYnkgZW1haWwgc2l6ZSBhbmQgZGF0ZS4gQ29tbWl0IFtkYjA3YzRiXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0L2RiMDdjNGJhMzY4YWUyZjRkMzhhNWIwNjI3ZTUyOWUwMzllMWE1YjcpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCMxMSAtLT4KCiMjIDIuMTguMTAgKDIwMjYtMTAtMTApCgotIE9uIG1vYmlsZSwgdGhlIHRvcC1sZWZ0IGFwcGxpY2F0aW9uIGljb24gb3BlbnMgYSBuYXRpdmUgYWNjb3VudCBzZWxlY3RvciB3aGVuIG1vcmUgdGhhbiBvbmUgZW1haWwgYWNjb3VudCBpcyBjb25maWd1cmVkLiBJdCBzdGFydHMgb24gdGhlIGN1cnJlbnQgYWNjb3VudCBhbmQgdXNlcyB0aGUgZXhpc3RpbmcgYWNjb3VudCBzd2l0Y2gtYW5kLXJlbG9hZCBiZWhhdmlvci4KLSBUaGUgaWNvbiBzdGF5cyBkZWNvcmF0aXZlIHdpdGggYSBzaW5nbGUgYWNjb3VudCwgYW5kIHRoZSBkZXNrdG9wIGFjY291bnQgYmFkZ2UgbWVudSBzdGF5cyBhdmFpbGFibGUuIFRoZSBtb2JpbGUgcGlja2VyIHByZXZlbnRzIHJlcGVhdGVkIHN3aXRjaGVzIHdoaWxlIGEgcmVxdWVzdCBpcyBwZW5kaW5nIGFuZCByZXN0b3JlcyB0aGUgY3VycmVudCBzZWxlY3Rpb24gYWZ0ZXIgYSBmYWlsdXJlLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0xMDogWyMxMF0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvMTApIOKAlCBSZWxlYXNlIDJcLjE4XC4xMDogY2hvb3NlIGFjY291bnRzIGZyb20gdGhlIG1vYmlsZSBhcHAgaWNvbi4gQ29tbWl0IFs2OGY1YWUyXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0LzY4ZjVhZTI2YTU5MmYxMTcyNWFiNjhmODIxOGZjNzA2NjlmZjZiM2EpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCMxMCAtLT4KCiMjIDIuMTguOSAoMjAyNi0xMC0xMCkKCi0gVG9nZ2xlIGJ1dHRvbnMgdmlzaWJseSByZXR1cm4gdG8gdW5zZWxlY3RlZCB3aGVuIHRhcHBlZCBhZ2FpbiwgaW5jbHVkaW5nIG9uIHRvdWNoIGJyb3dzZXJzIHRoYXQgcmV0YWluIGhvdmVyIHN0eWxpbmcuIEZ1bGwgc2NyZWVuLCBtdWx0aXBsZSBzZWxlY3Rpb24sIGZpbHRlcnMsIGNhbGVuZGFyLCBsYXlvdXQgYW5kIGNvbXBvc2UgbWF4aW1pemUgYnV0dG9ucyBrZWVwIHRoZWlyIHZpc3VhbCBhbmQgYWNjZXNzaWJsZSBzdGF0ZSBpbiBzeW5jLgotIFRoZSBmb290ZXIgdW5yZWFkIGZpbHRlciBhbmQgY3VycmVudC1wYWdlL2FsbC1wYWdlcyBzZWxlY3Rpb24gY29udHJvbHMgbm93IHRvZ2dsZSBvZmYgb24gYSBzZWNvbmQgdGFwLiBGaWx0ZXIgY2hhbmdlcyByZXNldCBzZWxlY3Rpb24gY29udHJvbHMgaW1tZWRpYXRlbHksIGFuZCBvdXRkYXRlZCBJRCByZXNwb25zZXMgY2Fubm90IHJlYWN0aXZhdGUgY2xlYXJlZCBzZWxlY3Rpb25zIG9yIHNlbGVjdCBtZXNzYWdlcyBpbiBhbm90aGVyIHZpZXcuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEwOiBbIzldKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzkpIOKAlCBSZWxlYXNlIDJcLjE4XC45OiB0b2dnbGUgYnV0dG9ucyB0dXJuIG9mZiBhbmQgcmVzZXQgdGhlaXIgc2VsZWN0ZWQgYXBwZWFyYW5jZS4gQ29tbWl0IFszYjAxNDg5XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0LzNiMDE0ODlkYmQ4YzEwYzM4OTM2Y2JmNTJkNGI2YTdiZDRmNDJiMzcpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCM5IC0tPgoKIyMgMi4xOC44ICgyMDI2LTEwLTEwKQoKLSBNb2JpbGUgc2VhcmNoIGZpdHMgaW4gdGhlIHRvcCBoZWFkZXIgcm93IGJlc2lkZSB0aGUgYXZhdGFyIGFuZCBhY3Rpb24gYnV0dG9ucy4gVGhlIGZpZWxkIGNhbiBzaHJpbmsgd2l0aCBhIGNsaXBwZWQgcGxhY2Vob2xkZXIsIGFuZCBlZGl0aW5nIGZyZWVzIHRoZSBzZWFyY2ggaWNvbidzIHNwYWNlIGZvciB0ZXh0LgotIFBvcnRhYmxlIGVtYWlsICguUFNFKSBpcyB0aGUgZmlyc3Qgb3B0aW9uIGluIHRoZSBtZXNzYWdlIEV4cG9ydCBtZW51LCBhaGVhZCBvZiBPcmlnaW5hbCBlbWFpbCAoLmVtbCkuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEwOiBbIzhdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzgpIOKAlCBSZWxlYXNlIDJcLjE4XC44OiBmaXQgbW9iaWxlIHNlYXJjaCBhdCB0aGUgdG9wIGFuZCBwdXQgUFNFIGV4cG9ydCBmaXJzdC4gQ29tbWl0IFtkZDAzNzI2XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0L2RkMDM3MjYzYTZmZGIwMGZlNTI1ZWQzOGVmN2JjMTgwOTdmNmQ2YTgpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCM4IC0tPgoKIyMgMi4xOC43ICgyMDI2LTEwLTEwKQoKLSBTZXR0aW5ncyDihpIgQXBwZWFyYW5jZSBub3cgaW5jbHVkZXMgYSBmdWxsIHNjcmVlbiBwcmVmZXJlbmNlIGFuZCBlbnRlci9leGl0IGNvbnRyb2xzLCByZW1lbWJlcmVkIGltbWVkaWF0ZWx5IGluIHRoZSBjdXJyZW50IGJyb3dzZXIuCi0gU3VwcG9ydGVkIG1vYmlsZSBicm93c2VycyBhc2sgb25jZSB3aGV0aGVyIHRvIHVzZSBmdWxsIHNjcmVlbi4gQm90aCBhbnN3ZXJzIGFyZSByZW1lbWJlcmVkOyByZW9wZW5pbmcgd2l0aCBmdWxsIHNjcmVlbiBwcmVmZXJyZWQgc2hvd3MgYSBoZWFkZXIgYnV0dG9uIHRvIHJlc3VtZSB3aXRoIHRoZSB0YXAgcmVxdWlyZWQgYnkgdGhlIGJyb3dzZXIuCi0gVGhlIGZpcnN0IG1vYmlsZSBwcm9tcHQgd2FpdHMgZm9yIGxvY2FsLWZpbGUgb3BlbmluZywgdXBkYXRlIG5vdGljZXMgYW5kIG90aGVyIGRpYWxvZ3MuIEJyb3dzZXIgZXhpdHMgYW5kIGZhaWxlZCByZXF1ZXN0cyBrZWVwIHRoZSBzYXZlZCBwcmVmZXJlbmNlIGF2YWlsYWJsZSBmb3IgYSBsYXRlciByZXRyeS4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMTA6IFsjN10oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvNykg4oCUIFJlbGVhc2UgMlwuMThcLjc6IHJlbWVtYmVyZWQgZnVsbCBzY3JlZW4gYW5kIGZpcnN0IG1vYmlsZSBwcm9tcHQuIENvbW1pdCBbMTIxMDIzN10oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC8xMjEwMjM3OTNkNmJkYTAxZDQwZTk1MzI5MjcyY2UxZDdmNGIwMzUzKS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjNyAtLT4KCiMjIDIuMTguNiAoMjAyNi0xMC0xMCkKCi0gT24gcGhvbmVzLCBzZWFyY2ggbm93IG9jY3VwaWVzIGl0cyBvd24gZnVsbC13aWR0aCBoZWFkZXIgcm93LiBUaGUgaWNvbiwgdGV4dCBmaWVsZCwgc2F2ZWQtc2VhcmNoIGFuZCBjbGVhciBidXR0b25zIHN0YXkgdG9nZXRoZXIgd2l0aG91dCB3cmFwcGluZy4KLSBVbHRyYSBDb21wYWN0IG1vZGUgbm8gbG9uZ2VyIHJlc2VydmVzIGRlc2t0b3AgbG9nbyBzcGFjZSBvbiBtb2JpbGUuIFRoZSBtZXNzYWdlIGFyZWEgYWRqdXN0cyB0byB0aGUgaGVhZGVyIGhlaWdodCwga2VlcGluZyB0aGUgZm9vdGVyIG5hdmlnYXRpb24gb24gc2NyZWVuLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0xMDogWyM2XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC82KSDigJQgUmVsZWFzZSAyXC4xOFwuNjogZml4IG1vYmlsZSBzZWFyY2ggbGF5b3V0LiBDb21taXQgWzVhYTVjODZdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvNWFhNWM4NjU3ZGY0YjNjYzlmZDY4Mzc3YmE5NmVhNjIzMGYyZjk2NykuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzYgLS0+CgojIyAyLjE4LjUgKDIwMjYtMTAtMTApCgotIFBvcnRhYmxlIGAucHNlYCBlbWFpbCBleHBvcnRzIGFuZCBkb3dubG9hZGVkIGNvbXBvc2UgZHJhZnRzIG5vdyBsZXQgeW91IGNob29zZSB0aGUgZm9sZGVyIGFuZCBmaWxlIG5hbWUsIGp1c3QgbGlrZSBzYXZpbmcgYXR0YWNobWVudHMsIHdoZW4gdGhlIGJyb3dzZXIgc3VwcG9ydHMgdGhlIG5hdGl2ZSBTYXZlIEFzIGRpYWxvZy4KLSBDYW5jZWxsaW5nIFNhdmUgQXMgc3RvcHMgYmVmb3JlIGF0dGFjaG1lbnRzIGFyZSBwcmVwYXJlZC4gQnJvd3NlcnMgd2l0aG91dCB0aGUgbmF0aXZlIGRpYWxvZyBvZmZlciBhIGZpbGUtbmFtZSBwcm9tcHQgYW5kIGtlZXAgdXNpbmcgbm9ybWFsIGRvd25sb2Fkcy4KLSBVcGRhdGVzIG5vdyBydW4gYXV0b21hdGVkIGNoZWNrcyBmb3IgbWFpbGJveCBzeW5jaHJvbml6YXRpb24sIGNhY2hpbmcsIGRlbGV0aW9ucywgY2xlYW51cCwgZmlsZSBvcGVuaW5nIGFuZCBleHBvcnRzIGJlZm9yZSBtZXJnaW5nIGNoYW5nZXMuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEwOiBbIzVdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzUpIOKAlCBSZWxlYXNlIDJcLjE4XC41OiBTYXZlIEFzIGZvciBQU0UgZmlsZXMgYW5kIHJlZ3Jlc3Npb24gQ0kuIENvbW1pdCBbOGI3ZDE5N10oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC84YjdkMTk3NjNhMDEyYzhhNWFjZDdmNzc5ZTljNzVlMWFiNTlmY2U1KS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjNSAtLT4KCiMjIDIuMTguNCAoMjAyNi0xMC0wNykKCi0gUXVldWluZyBhIGRlbGV0aW9uIGltbWVkaWF0ZWx5IHJlbW92ZXMgaXRzIHJvd3MgZnJvbSB0aGUgdmlzaWJsZSBmb2xkZXIsIGluY2x1ZGluZyBhZnRlciBHbWFpbCBoaXN0b3J5IGhhcyBpbnZhbGlkYXRlZCB0aGUgcGFnZSBjYWNoZS4gUmVhZC91bnJlYWQsIHJlc3RvcmUgYW5kIHBlcm1hbmVudC1kZWxldGUgYWN0aW9ucyBhbHNvIHVwZGF0ZSB2aXNpYmxlIHJvd3Mgd2l0aG91dCByZWx5aW5nIG9uIGEgY2FjaGVkIHBhZ2UuCi0gUmVmcmVzaGVkIGxpc3RzIGhpZGUgcGVuZGluZyBxdWV1ZWQgZGVsZXRpb25zIHVudGlsIHRoZXkgYXJlIHByb2Nlc3NlZCBvciB1bmRvbmUuIE9wdGltaXN0aWMgY2FjaGUgdXBkYXRlcyBwcmVzZXJ2ZSBHbWFpbCByZXZpc2lvbiBhbmQgdmlldy1maWx0ZXIgbWV0YWRhdGEuCi0gQmFja2dyb3VuZCBsaXN0IHJlc3BvbnNlcyBzdGFydGVkIGJlZm9yZSBhIG1haWxib3ggYWN0aW9uIGNhbm5vdCByZXBsYWNlIHRoZSB1cGRhdGVkIGxpc3QuIE11bHRpLWJhdGNoIGRlbGV0aW9uIGtlZXBzIHVzaW5nIGl0cyBvcmlnaW5hbCBmb2xkZXIgd2hlbiB0aGUgdXNlciBuYXZpZ2F0ZXMgZWxzZXdoZXJlLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0wNzogWyM0XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC80KSDigJQgUmVsZWFzZSAyXC4xOFwuNDogcmVtb3ZlIHF1ZXVlZCBkZWxldGlvbnMgZnJvbSBtZXNzYWdlIGxpc3RzIGltbWVkaWF0ZWx5LiBDb21taXQgWzMyN2FiMDVdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvMzI3YWIwNTlhY2Y2ZjRmM2Q3NGY4NjI3OGE0Y2FmZDFkMmM2NjhlYykuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzQgLS0+CgojIyAyLjE4LjMgKDIwMjYtMTAtMDYpCgotIEdtYWlsIGFjY291bnRzIG5vdyBzYXZlIGEgcGVyLWFjY291bnQgYGhpc3RvcnlJZGAgY2hlY2twb2ludCBhbmQgcmVxdWVzdCBtYWlsYm94IGNoYW5nZXMgc2luY2UgdGhlIGxhc3Qgc3VjY2Vzc2Z1bCBzeW5jLiBVbmNoYW5nZWQgbWVzc2FnZSBkZXRhaWxzLCBib2RpZXMgYW5kIGNhbGVuZGFyIGVudHJpZXMgYXJlIHJldXNlZCBmcm9tIGNhY2hlLgotIE5ldyBtYWlsLCByZWFkL3VucmVhZCBjaGFuZ2VzLCBtb3ZlcywgZGVsZXRpb25zIGFuZCBkcmFmdCBjaGFuZ2VzIHVwZGF0ZSB0aGUgcmVsZXZhbnQgZm9sZGVycy4gQmFja2dyb3VuZCByZWZyZXNoIHByZXNlcnZlcyB0aGUgdmlzaWJsZSBHbWFpbCBwYWdlIGFuZCBmaWx0ZXJzLCBpbmNsdWRpbmcgY2hhbmdlcyB0aGF0IGxlYXZlIG1lc3NhZ2UgY291bnRzIHVuY2hhbmdlZC4KLSBFeHBpcmVkIEdtYWlsIGhpc3RvcnkgY2hlY2twb2ludHMgcmVidWlsZCB0aGUgcmVxdWVzdGVkIGNhY2hlZCB2aWV3cyBzYWZlbHkuIEludGVycnVwdGVkLCByYXRlLWxpbWl0ZWQgb3IgZmFpbGVkIHJlcXVlc3RzIHByZXNlcnZlIHRoZSBjaGVja3BvaW50IGFuZCBhdmFpbGFibGUgY2FjaGVkIG1lc3NhZ2VzIGZvciByZXRyeS4KLSBTeW5jaHJvbml6YXRpb24gY29vcmRpbmF0ZXMgY29uY3VycmVudCByZXF1ZXN0cywga2VlcHMgYWNjb3VudHMgaXNvbGF0ZWQsIGFuZCByZWplY3RzIHN0YWxlIGNhY2hlIHdyaXRlcy4gTG9jYWwgbWFpbGJveCBhY3Rpb25zIGludmFsaWRhdGUgb3IgdXBkYXRlIHRoZSBjb3JyZXNwb25kaW5nIGNhY2hlZCBtZXNzYWdlcy4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMDY6IFsjM10oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvMykg4oCUIFJlbGVhc2UgMlwuMThcLjM6IGluY3JlbWVudGFsIEdtYWlsIHN5bmMgdXNpbmcgaGlzdG9yeUlkLiBDb21taXQgWzY3ZjM4MTRdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvNjdmMzgxNGYwNTliMjFhNzFmMGJiMjhkNjA0ZDNlZjc5NzYzNzc1YikuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzMgLS0+CgojIyAyLjE4LjIgKDIwMjYtMTAtMDYpCgotIE9wZW5pbmcgYSBgLnBzZWAgZmlsZSByZXF1ZXN0cyB0aGUgZXhpc3RpbmcgUFdBIHdpbmRvdyB3aXRob3V0IHJlbG9hZGluZyBpdCBvbiBicm93c2VycyBzdXBwb3J0aW5nIHRoZSBMYXVuY2ggSGFuZGxlciBBUEkuIE11bHRpcGxlIGZpbGVzIG9wZW5lZCB0b2dldGhlciBzaGFyZSBvbmUgd2luZG93LgotIEEgbmV3IGZpbGUtbGF1bmNoIHdpbmRvdyBnb2VzIGRpcmVjdGx5IHRvIGl0cyBsb2NhbCBmaWxlcy4gU3RhcnR1cCBmb2xkZXIvbWVzc2FnZSBzeW5jaW5nLCBxdWV1ZWQgbWFpbGJveCB3b3JrLCBwb2xsaW5nLCBhbmQgbWVzc2FnZSBwcmVmZXRjaCBzdGF5IHBhdXNlZCB1bnRpbCBPcGVuIG1haWxib3ggb3IgUmVmcmVzaCBpcyBjaG9zZW4uIFBhc3N3b3JkIHNpZ24taW4gcHJlc2VydmVzIHRoaXMgYmVoYXZpb3IuCi0gRm9sZGVyIGNsZWFudXAgbm93IHNob3dzIGEgcHJvZ3Jlc3MgYmFyLCBzcGlubmVyLCBwcm9jZXNzZWQgY291bnRzLCBlc3RpbWF0ZWQgZmluaXNoIHRpbWUsIGFuZCBDYW5jZWwuIEVzdGltYXRlcyBhZGp1c3QgYWZ0ZXIgY29tcGxldGVkIGJhdGNoZXMuIENhbmNlbGxhdGlvbiBzdG9wcyBmdXR1cmUgYmF0Y2hlcyBhZnRlciB0aGUgY3VycmVudCByZXF1ZXN0IGZpbmlzaGVzIGFuZCBwcmVzZXJ2ZXMgdGhlIHJlbWFpbmluZyBzZWxlY3Rpb24gZm9yIGEgY29uZmlybWVkIHJlc3VtZS4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMDY6IFsjMl0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvMikg4oCUIFJlbGVhc2UgMlwuMThcLjI6IGZhc3QgUFNFIGZpbGUgbGF1bmNoZXMgYW5kIGNhbmNlbGxhYmxlIGNsZWFudXAgcHJvZ3Jlc3MuIENvbW1pdCBbNzg4YmQyMl0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC83ODhiZDIyNGZmYzg3MTAxOGM5MDQwYzRkYjBiZDczOGRkOGM1NWM1KS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjMiAtLT4KCiMjIDIuMTguMSAoMjAyNi0xMC0wNikKCi0gQWRkZWQgdGhpcyBjaGFuZ2Vsb2cgYW5kIGF1dG9tYXRpYyBtYWludGVuYW5jZSBhZnRlciBldmVyeSBtZXJnZSBpbnRvIGBtYWluYCwgaW5jbHVkaW5nIEdpdEh1YiBtZXJnZSwgc3F1YXNoLCBhbmQgcmViYXNlIG1lcmdlcy4KLSBFYWNoIG1lcmdlIHB1Ymxpc2hlcyBhIG5ldyBhcHAgdmVyc2lvbiBhdXRvbWF0aWNhbGx5IGlmIGl0cyBjaGFuZ2VzIGRvIG5vdCBhbHJlYWR5IGluY2x1ZGUgYSBoaWdoZXIgdmVyc2lvbiBudW1iZXIuCi0gVGhlIHVwZGF0ZSBkaWFsb2cgcHJlc2VudHMgcmVsZWFzZSBub3RlcyBiZWZvcmUgaW5zdGFsbGF0aW9uIGFuZCBhZ2FpbiBhZnRlciBhIHN1Y2Nlc3NmdWwgdXBkYXRlLiBOb3RlcyBhcmUgcGlubmVkIHRvIHRoZSBzYW1lIHNvdXJjZSByZXZpc2lvbiBhcyB0aGUgZG93bmxvYWRlZCBQSFAgZmlsZS4KLSBUaGUgUEhQIGZpbGUgaW5jbHVkZXMgYnVuZGxlZCByZWxlYXNlIG5vdGVzIHNvIGRlcGxveW1lbnQgY29udGludWVzIHRvIHJlcXVpcmUgb25seSBgaW5kZXgucGhwYC4KCiMjIyBTZW50LCBmb2xkZXIgY2xlYW51cCBhbmQgV2luZG93cyBmaWxlcwoKLSBTZW50LWZvbGRlciByb3dzIGFuZCBjYWxlbmRhciBlbnRyaWVzIHNob3cgcmVjaXBpZW50IG5hbWVzIGFuZCBhZGRyZXNzZXMsIHdpdGggQ2MvQmNjIGZhbGxiYWNrIHdoZW4gVG8gaXMgZW1wdHkuIFNlbmRlciBkZXRhaWxzIHJlbWFpbiBhdmFpbGFibGUgZm9yIHJlcGxpZXMgYW5kIHNlbmRlciBmaWx0ZXJpbmcuCi0gQWRkZWQgYSByZWQgY2xlYW51cCBiaW4gYWZ0ZXIgZWFjaCBmb2xkZXIncyB1bnJlYWQgY291bnQuIENob29zZSBvbmUgd2Vlaywgb25lIG1vbnRoLCB0d28gbW9udGhzLCBhbGwgbWVzc2FnZXMsIG9yIGEgY3VzdG9tIGRhdGU7IGN1dG9mZiBkYXRlcyBhcmUgaW5jbHVzaXZlIGFuZCBkaXNwbGF5ZWQgaW4gdGhlIGNvbmZpZ3VyZWQgYWNjb3VudCB0aW1lem9uZS4KLSBGb2xkZXIgY2xlYW51cCBwcmV2aWV3cyBhbGwgbWF0Y2hpbmcgbWVzc2FnZXMgYW5kIGFsd2F5cyByZXF1aXJlcyB0eXBpbmcgYFlFUyBERUxFVEUgQUxMYC4gU2VydmVyIHNuYXBzaG90cyBiaW5kIHRoZSBvcGVyYXRpb24gdG8gdGhlIGFjY291bnQsIGZvbGRlciwgc2VsZWN0ZWQgbWVzc2FnZXMsIGFuZCBkZXN0aW5hdGlvbjsgYmF0Y2hlcyBjYW4gcmVzdW1lIGFmdGVyIGEgZmFpbGVkIHJlcXVlc3QuCi0gQ2xlYW51cCBub3JtYWxseSBtb3ZlcyBtZXNzYWdlcyB0byBUcmFzaC4gQ2xlYW5pbmcgVHJhc2gsIG9yIGFuIElNQVAgYWNjb3VudCB3aXRob3V0IGEgZGV0ZWN0ZWQgVHJhc2ggZm9sZGVyLCBkZWxldGVzIHBlcm1hbmVudGx5OyB0aGUgY29uZmlybWF0aW9uIGV4cGxhaW5zIHdoaWNoIG9wZXJhdGlvbiBhcHBsaWVzLgotIEFkZGVkIGJsYWNrLWNhdCBhcHBsaWNhdGlvbiBhbmQgZG9jdW1lbnQgaWNvbnMsIGEgV2luZG93cyBgLmljb2AsIHBvcnRhYmxlIGAucHNlYCBlbWFpbCBhbmQgZHJhZnQgZmlsZXMsIGFuZCBsb2NhbC1maWxlIG9wZW5pbmcgd2l0aCBSZXBseSwgUmVwbHkgYWxsLCBGb3J3YXJkLCBhbmQgRWRpdCBjb3B5LgotIEFkZGVkIFdpbmRvd3MgYXBwIGluc3RhbGxhdGlvbiwgYC5wc2VgIGFzc29jaWF0aW9uLCBhbmQgaWNvbiBzZXR1cCBpbnN0cnVjdGlvbnMgaW4gYFJFQURNRS1XaW5kb3dzLVBTRS5tZGAuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTA2OiBbIzFdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzEpIOKAlCBSZWxlYXNlIDJcLjE4XC4xOiBTZW50IHJlY2lwaWVudHMsIGZvbGRlciBjbGVhbnVwLCBQU0UgZmlsZXMgYW5kIHVwZGF0ZSBjaGFuZ2Vsb2cuIENvbW1pdCBbY2IwMmVmZl0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC9jYjAyZWZmMTQwYWJlODFhYjNkNWQ4ZGMwYTNkNDBmMTg5M2Y4ZWU1KS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjMSAtLT4K', true) ?: '';
+  return base64_decode('IyBQU0UgRW1haWwgQ2xpZW50IGNoYW5nZWxvZwoKUmVsZWFzZSBub3RlcyBhcmUgc2hvd24gd2hlbiBjaGVja2luZyBmb3IgYW4gdXBkYXRlIGFuZCBhZnRlciBhbiB1cGRhdGUgaXMgaW5zdGFsbGVkLiBEYXRlcyBpbiBhdXRvbWF0aWNhbGx5IHJlY29yZGVkIG1lcmdlIGVudHJpZXMgdXNlIFVUQy4gVGhlIHJlcG9zaXRvcnkga2VlcHMgdGhlIGNvbXBsZXRlIGhpc3Rvcnk7IHRoZSBzaW5nbGUgUEhQIGZpbGUgYnVuZGxlcyB0aGUgbGF0ZXN0IG5vdGVzIGZvciBvZmZsaW5lIHVzZS4KCiMjIDIuMTguMTIgKDIwMjYtMTItMDEpCgotICoqSW1wb3J0IE1TRyoqIGluIHRoZSBsZWZ0IHBhbmUgc2F2ZXMgYW4gT3V0bG9vayBlbWFpbCBpbiB0aGUgYWN0aXZlIGFjY291bnTigJlzIEluYm94IGFuZCBpbW1lZGlhdGVseSBvcGVucyB0aGUgaW1wb3J0ZWQgY29weSBpbiB0aGUgcmVhZGluZyBwYW5lLiBJdCBwcmVzZXJ2ZXMgbWVzc2FnZSBkYXRlcywgcmVjaXBpZW50cywgcGxhaW4tdGV4dCBhbmQgSFRNTCBib2RpZXMsIGZpbGUgYXR0YWNobWVudHMsIGFuZCBhdHRhY2hlZCBlbWFpbHMuIFRoZSBsaW1pdCBpcyAxNSBNQiBwZXIgTVNHLgoKIyMgMi4xOC4xMSAoMjAyNi0xMC0xMikKCi0gRWFjaCBhY2NvdW50IHVuZGVyIFNwYWNlIHVzZWQgaGFzIGEgQ2xlYW4gYnV0dG9uLiBBY2NvdW50IGNsZWFudXAgcHJldmlld3MgZW1haWwgbGFyZ2VyIHRoYW4gMSwgNSwgMTAsIDIwIG9yIDUwIE1CLCBvciBhIGN1c3RvbSBzaXplLCBhY3Jvc3MgYWxsIGZvbGRlcnMgaW5jbHVkaW5nIFNwYW0gYW5kIFRyYXNoLgotIEFueSBkYXRlIGlzIHRoZSBkZWZhdWx0LiBDaG9vc2Ugb2xkZXIgdGhhbiAxLCAzIG9yIDYgbW9udGhzLCBvciAxLCAyLCAzIG9yIDUgeWVhcnMsIG9yIGFuIGluY2x1c2l2ZSBjdXN0b20gZGF0ZSByYW5nZSB3aXRoIGVpdGhlciBlbmRwb2ludCBvcHRpb25hbC4gRGF0ZXMgZm9sbG93IHRoZSBzZWxlY3RlZCBhY2NvdW50IHRpbWV6b25lLgotIFNlbGVjdCBpbmRpdmlkdWFsIG1lc3NhZ2VzLCB0aGUgY3VycmVudCBwcmV2aWV3IHBhZ2Ugb3IgYWxsIG1hdGNoaW5nIG1lc3NhZ2VzLiBEZWxldGlvbiBhbHdheXMgcmVxdWlyZXMgYFlFUyBERUxFVEUgU0VMRUNURURgOyBtZXNzYWdlcyBhbHJlYWR5IGluIFRyYXNoLCBvciBhbiBJTUFQIGFjY291bnQgd2l0aG91dCBUcmFzaCwgYXJlIGNsZWFybHkgbWFya2VkIGZvciBwZXJtYW5lbnQgZGVsZXRpb24uIE90aGVyIG1lc3NhZ2VzIG1vdmUgdG8gVHJhc2gsIHdoaWNoIGRvZXMgbm90IGltbWVkaWF0ZWx5IGZyZWUgbWFpbGJveCBxdW90YS4KLSBTZWFyY2ggYW5kIGRlbGV0aW9uIHJ1biBpbiBjYW5jZWxsYWJsZSBiYXRjaGVzLiBTZXJ2ZXIgc25hcHNob3RzIGtlZXAgYWNjb3VudHMsIG1lc3NhZ2UgaWRlbnRpZmllcnMgYW5kIHRoZSBjb25maXJtZWQgc2VsZWN0aW9uIGlzb2xhdGVkOyByZXRyaWVzIHJlc3VtZSB0aGF0IHNhbWUgc2VsZWN0aW9uLiBEZXBsb3ltZW50IHN0aWxsIHJlcXVpcmVzIG9ubHkgYGluZGV4LnBocGAuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEyOiBbIzExXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC8xMSkg4oCUIFJlbGVhc2UgMlwuMThcLjExOiBjbGVhbiBhY2NvdW50cyBieSBlbWFpbCBzaXplIGFuZCBkYXRlLiBDb21taXQgW2RiMDdjNGJdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvZGIwN2M0YmEzNjhhZTJmNGQzOGE1YjA2MjdlNTI5ZTAzOWUxYTViNykuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzExIC0tPgoKIyMgMi4xOC4xMCAoMjAyNi0xMC0xMCkKCi0gT24gbW9iaWxlLCB0aGUgdG9wLWxlZnQgYXBwbGljYXRpb24gaWNvbiBvcGVucyBhIG5hdGl2ZSBhY2NvdW50IHNlbGVjdG9yIHdoZW4gbW9yZSB0aGFuIG9uZSBlbWFpbCBhY2NvdW50IGlzIGNvbmZpZ3VyZWQuIEl0IHN0YXJ0cyBvbiB0aGUgY3VycmVudCBhY2NvdW50IGFuZCB1c2VzIHRoZSBleGlzdGluZyBhY2NvdW50IHN3aXRjaC1hbmQtcmVsb2FkIGJlaGF2aW9yLgotIFRoZSBpY29uIHN0YXlzIGRlY29yYXRpdmUgd2l0aCBhIHNpbmdsZSBhY2NvdW50LCBhbmQgdGhlIGRlc2t0b3AgYWNjb3VudCBiYWRnZSBtZW51IHN0YXlzIGF2YWlsYWJsZS4gVGhlIG1vYmlsZSBwaWNrZXIgcHJldmVudHMgcmVwZWF0ZWQgc3dpdGNoZXMgd2hpbGUgYSByZXF1ZXN0IGlzIHBlbmRpbmcgYW5kIHJlc3RvcmVzIHRoZSBjdXJyZW50IHNlbGVjdGlvbiBhZnRlciBhIGZhaWx1cmUuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEwOiBbIzEwXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC8xMCkg4oCUIFJlbGVhc2UgMlwuMThcLjEwOiBjaG9vc2UgYWNjb3VudHMgZnJvbSB0aGUgbW9iaWxlIGFwcCBpY29uLiBDb21taXQgWzY4ZjVhZTJdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvNjhmNWFlMjZhNTkyZjExNzI1YWI2OGY4MjE4ZmM3MDY2OWZmNmIzYSkuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzEwIC0tPgoKIyMgMi4xOC45ICgyMDI2LTEwLTEwKQoKLSBUb2dnbGUgYnV0dG9ucyB2aXNpYmx5IHJldHVybiB0byB1bnNlbGVjdGVkIHdoZW4gdGFwcGVkIGFnYWluLCBpbmNsdWRpbmcgb24gdG91Y2ggYnJvd3NlcnMgdGhhdCByZXRhaW4gaG92ZXIgc3R5bGluZy4gRnVsbCBzY3JlZW4sIG11bHRpcGxlIHNlbGVjdGlvbiwgZmlsdGVycywgY2FsZW5kYXIsIGxheW91dCBhbmQgY29tcG9zZSBtYXhpbWl6ZSBidXR0b25zIGtlZXAgdGhlaXIgdmlzdWFsIGFuZCBhY2Nlc3NpYmxlIHN0YXRlIGluIHN5bmMuCi0gVGhlIGZvb3RlciB1bnJlYWQgZmlsdGVyIGFuZCBjdXJyZW50LXBhZ2UvYWxsLXBhZ2VzIHNlbGVjdGlvbiBjb250cm9scyBub3cgdG9nZ2xlIG9mZiBvbiBhIHNlY29uZCB0YXAuIEZpbHRlciBjaGFuZ2VzIHJlc2V0IHNlbGVjdGlvbiBjb250cm9scyBpbW1lZGlhdGVseSwgYW5kIG91dGRhdGVkIElEIHJlc3BvbnNlcyBjYW5ub3QgcmVhY3RpdmF0ZSBjbGVhcmVkIHNlbGVjdGlvbnMgb3Igc2VsZWN0IG1lc3NhZ2VzIGluIGFub3RoZXIgdmlldy4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMTA6IFsjOV0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvOSkg4oCUIFJlbGVhc2UgMlwuMThcLjk6IHRvZ2dsZSBidXR0b25zIHR1cm4gb2ZmIGFuZCByZXNldCB0aGVpciBzZWxlY3RlZCBhcHBlYXJhbmNlLiBDb21taXQgWzNiMDE0ODldKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvM2IwMTQ4OWRiZDhjMTBjMzg5MzZjYmY1MmQ0YjZhN2JkNGY0MmIzNykuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzkgLS0+CgojIyAyLjE4LjggKDIwMjYtMTAtMTApCgotIE1vYmlsZSBzZWFyY2ggZml0cyBpbiB0aGUgdG9wIGhlYWRlciByb3cgYmVzaWRlIHRoZSBhdmF0YXIgYW5kIGFjdGlvbiBidXR0b25zLiBUaGUgZmllbGQgY2FuIHNocmluayB3aXRoIGEgY2xpcHBlZCBwbGFjZWhvbGRlciwgYW5kIGVkaXRpbmcgZnJlZXMgdGhlIHNlYXJjaCBpY29uJ3Mgc3BhY2UgZm9yIHRleHQuCi0gUG9ydGFibGUgZW1haWwgKC5QU0UpIGlzIHRoZSBmaXJzdCBvcHRpb24gaW4gdGhlIG1lc3NhZ2UgRXhwb3J0IG1lbnUsIGFoZWFkIG9mIE9yaWdpbmFsIGVtYWlsICguZW1sKS4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMTA6IFsjOF0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvOCkg4oCUIFJlbGVhc2UgMlwuMThcLjg6IGZpdCBtb2JpbGUgc2VhcmNoIGF0IHRoZSB0b3AgYW5kIHB1dCBQU0UgZXhwb3J0IGZpcnN0LiBDb21taXQgW2RkMDM3MjZdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9jb21taXQvZGQwMzcyNjNhNmZkYjAwZmU1MjVlZDM4ZWY3YmMxODA5N2Y2ZDZhOCkuIDwhLS0gcHNlLXByOnppb2JpdC9QU0UtRW1haWwtQ2xpZW50IzggLS0+CgojIyAyLjE4LjcgKDIwMjYtMTAtMTApCgotIFNldHRpbmdzIOKGkiBBcHBlYXJhbmNlIG5vdyBpbmNsdWRlcyBhIGZ1bGwgc2NyZWVuIHByZWZlcmVuY2UgYW5kIGVudGVyL2V4aXQgY29udHJvbHMsIHJlbWVtYmVyZWQgaW1tZWRpYXRlbHkgaW4gdGhlIGN1cnJlbnQgYnJvd3Nlci4KLSBTdXBwb3J0ZWQgbW9iaWxlIGJyb3dzZXJzIGFzayBvbmNlIHdoZXRoZXIgdG8gdXNlIGZ1bGwgc2NyZWVuLiBCb3RoIGFuc3dlcnMgYXJlIHJlbWVtYmVyZWQ7IHJlb3BlbmluZyB3aXRoIGZ1bGwgc2NyZWVuIHByZWZlcnJlZCBzaG93cyBhIGhlYWRlciBidXR0b24gdG8gcmVzdW1lIHdpdGggdGhlIHRhcCByZXF1aXJlZCBieSB0aGUgYnJvd3Nlci4KLSBUaGUgZmlyc3QgbW9iaWxlIHByb21wdCB3YWl0cyBmb3IgbG9jYWwtZmlsZSBvcGVuaW5nLCB1cGRhdGUgbm90aWNlcyBhbmQgb3RoZXIgZGlhbG9ncy4gQnJvd3NlciBleGl0cyBhbmQgZmFpbGVkIHJlcXVlc3RzIGtlZXAgdGhlIHNhdmVkIHByZWZlcmVuY2UgYXZhaWxhYmxlIGZvciBhIGxhdGVyIHJldHJ5LgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0xMDogWyM3XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC83KSDigJQgUmVsZWFzZSAyXC4xOFwuNzogcmVtZW1iZXJlZCBmdWxsIHNjcmVlbiBhbmQgZmlyc3QgbW9iaWxlIHByb21wdC4gQ29tbWl0IFsxMjEwMjM3XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0LzEyMTAyMzc5M2Q2YmRhMDFkNDBlOTUzMjkyNzJjZTFkN2Y0YjAzNTMpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCM3IC0tPgoKIyMgMi4xOC42ICgyMDI2LTEwLTEwKQoKLSBPbiBwaG9uZXMsIHNlYXJjaCBub3cgb2NjdXBpZXMgaXRzIG93biBmdWxsLXdpZHRoIGhlYWRlciByb3cuIFRoZSBpY29uLCB0ZXh0IGZpZWxkLCBzYXZlZC1zZWFyY2ggYW5kIGNsZWFyIGJ1dHRvbnMgc3RheSB0b2dldGhlciB3aXRob3V0IHdyYXBwaW5nLgotIFVsdHJhIENvbXBhY3QgbW9kZSBubyBsb25nZXIgcmVzZXJ2ZXMgZGVza3RvcCBsb2dvIHNwYWNlIG9uIG1vYmlsZS4gVGhlIG1lc3NhZ2UgYXJlYSBhZGp1c3RzIHRvIHRoZSBoZWFkZXIgaGVpZ2h0LCBrZWVwaW5nIHRoZSBmb290ZXIgbmF2aWdhdGlvbiBvbiBzY3JlZW4uCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTEwOiBbIzZdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzYpIOKAlCBSZWxlYXNlIDJcLjE4XC42OiBmaXggbW9iaWxlIHNlYXJjaCBsYXlvdXQuIENvbW1pdCBbNWFhNWM4Nl0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC81YWE1Yzg2NTdkZjRiM2NjOWZkNjgzNzdiYTk2ZWE2MjMwZjJmOTY3KS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjNiAtLT4KCiMjIDIuMTguNSAoMjAyNi0xMC0xMCkKCi0gUG9ydGFibGUgYC5wc2VgIGVtYWlsIGV4cG9ydHMgYW5kIGRvd25sb2FkZWQgY29tcG9zZSBkcmFmdHMgbm93IGxldCB5b3UgY2hvb3NlIHRoZSBmb2xkZXIgYW5kIGZpbGUgbmFtZSwganVzdCBsaWtlIHNhdmluZyBhdHRhY2htZW50cywgd2hlbiB0aGUgYnJvd3NlciBzdXBwb3J0cyB0aGUgbmF0aXZlIFNhdmUgQXMgZGlhbG9nLgotIENhbmNlbGxpbmcgU2F2ZSBBcyBzdG9wcyBiZWZvcmUgYXR0YWNobWVudHMgYXJlIHByZXBhcmVkLiBCcm93c2VycyB3aXRob3V0IHRoZSBuYXRpdmUgZGlhbG9nIG9mZmVyIGEgZmlsZS1uYW1lIHByb21wdCBhbmQga2VlcCB1c2luZyBub3JtYWwgZG93bmxvYWRzLgotIFVwZGF0ZXMgbm93IHJ1biBhdXRvbWF0ZWQgY2hlY2tzIGZvciBtYWlsYm94IHN5bmNocm9uaXphdGlvbiwgY2FjaGluZywgZGVsZXRpb25zLCBjbGVhbnVwLCBmaWxlIG9wZW5pbmcgYW5kIGV4cG9ydHMgYmVmb3JlIG1lcmdpbmcgY2hhbmdlcy4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMTA6IFsjNV0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvNSkg4oCUIFJlbGVhc2UgMlwuMThcLjU6IFNhdmUgQXMgZm9yIFBTRSBmaWxlcyBhbmQgcmVncmVzc2lvbiBDSS4gQ29tbWl0IFs4YjdkMTk3XShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0LzhiN2QxOTc2M2EwMTJjOGE1YWNkN2Y3NzllOWM3NWUxYWI1OWZjZTUpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCM1IC0tPgoKIyMgMi4xOC40ICgyMDI2LTEwLTA3KQoKLSBRdWV1aW5nIGEgZGVsZXRpb24gaW1tZWRpYXRlbHkgcmVtb3ZlcyBpdHMgcm93cyBmcm9tIHRoZSB2aXNpYmxlIGZvbGRlciwgaW5jbHVkaW5nIGFmdGVyIEdtYWlsIGhpc3RvcnkgaGFzIGludmFsaWRhdGVkIHRoZSBwYWdlIGNhY2hlLiBSZWFkL3VucmVhZCwgcmVzdG9yZSBhbmQgcGVybWFuZW50LWRlbGV0ZSBhY3Rpb25zIGFsc28gdXBkYXRlIHZpc2libGUgcm93cyB3aXRob3V0IHJlbHlpbmcgb24gYSBjYWNoZWQgcGFnZS4KLSBSZWZyZXNoZWQgbGlzdHMgaGlkZSBwZW5kaW5nIHF1ZXVlZCBkZWxldGlvbnMgdW50aWwgdGhleSBhcmUgcHJvY2Vzc2VkIG9yIHVuZG9uZS4gT3B0aW1pc3RpYyBjYWNoZSB1cGRhdGVzIHByZXNlcnZlIEdtYWlsIHJldmlzaW9uIGFuZCB2aWV3LWZpbHRlciBtZXRhZGF0YS4KLSBCYWNrZ3JvdW5kIGxpc3QgcmVzcG9uc2VzIHN0YXJ0ZWQgYmVmb3JlIGEgbWFpbGJveCBhY3Rpb24gY2Fubm90IHJlcGxhY2UgdGhlIHVwZGF0ZWQgbGlzdC4gTXVsdGktYmF0Y2ggZGVsZXRpb24ga2VlcHMgdXNpbmcgaXRzIG9yaWdpbmFsIGZvbGRlciB3aGVuIHRoZSB1c2VyIG5hdmlnYXRlcyBlbHNld2hlcmUuCgojIyMgTWVyZ2VkIGNoYW5nZXMKLSAyMDI2LTEwLTA3OiBbIzRdKGh0dHBzOi8vZ2l0aHViLmNvbS96aW9iaXQvUFNFLUVtYWlsLUNsaWVudC9wdWxsLzQpIOKAlCBSZWxlYXNlIDJcLjE4XC40OiByZW1vdmUgcXVldWVkIGRlbGV0aW9ucyBmcm9tIG1lc3NhZ2UgbGlzdHMgaW1tZWRpYXRlbHkuIENvbW1pdCBbMzI3YWIwNV0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC8zMjdhYjA1OWFjZjZmNGYzZDc0Zjg2Mjc4YTRjYWZkMWQyYzY2OGVjKS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjNCAtLT4KCiMjIDIuMTguMyAoMjAyNi0xMC0wNikKCi0gR21haWwgYWNjb3VudHMgbm93IHNhdmUgYSBwZXItYWNjb3VudCBgaGlzdG9yeUlkYCBjaGVja3BvaW50IGFuZCByZXF1ZXN0IG1haWxib3ggY2hhbmdlcyBzaW5jZSB0aGUgbGFzdCBzdWNjZXNzZnVsIHN5bmMuIFVuY2hhbmdlZCBtZXNzYWdlIGRldGFpbHMsIGJvZGllcyBhbmQgY2FsZW5kYXIgZW50cmllcyBhcmUgcmV1c2VkIGZyb20gY2FjaGUuCi0gTmV3IG1haWwsIHJlYWQvdW5yZWFkIGNoYW5nZXMsIG1vdmVzLCBkZWxldGlvbnMgYW5kIGRyYWZ0IGNoYW5nZXMgdXBkYXRlIHRoZSByZWxldmFudCBmb2xkZXJzLiBCYWNrZ3JvdW5kIHJlZnJlc2ggcHJlc2VydmVzIHRoZSB2aXNpYmxlIEdtYWlsIHBhZ2UgYW5kIGZpbHRlcnMsIGluY2x1ZGluZyBjaGFuZ2VzIHRoYXQgbGVhdmUgbWVzc2FnZSBjb3VudHMgdW5jaGFuZ2VkLgotIEV4cGlyZWQgR21haWwgaGlzdG9yeSBjaGVja3BvaW50cyByZWJ1aWxkIHRoZSByZXF1ZXN0ZWQgY2FjaGVkIHZpZXdzIHNhZmVseS4gSW50ZXJydXB0ZWQsIHJhdGUtbGltaXRlZCBvciBmYWlsZWQgcmVxdWVzdHMgcHJlc2VydmUgdGhlIGNoZWNrcG9pbnQgYW5kIGF2YWlsYWJsZSBjYWNoZWQgbWVzc2FnZXMgZm9yIHJldHJ5LgotIFN5bmNocm9uaXphdGlvbiBjb29yZGluYXRlcyBjb25jdXJyZW50IHJlcXVlc3RzLCBrZWVwcyBhY2NvdW50cyBpc29sYXRlZCwgYW5kIHJlamVjdHMgc3RhbGUgY2FjaGUgd3JpdGVzLiBMb2NhbCBtYWlsYm94IGFjdGlvbnMgaW52YWxpZGF0ZSBvciB1cGRhdGUgdGhlIGNvcnJlc3BvbmRpbmcgY2FjaGVkIG1lc3NhZ2VzLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0wNjogWyMzXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC8zKSDigJQgUmVsZWFzZSAyXC4xOFwuMzogaW5jcmVtZW50YWwgR21haWwgc3luYyB1c2luZyBoaXN0b3J5SWQuIENvbW1pdCBbNjdmMzgxNF0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L2NvbW1pdC82N2YzODE0ZjA1OWIyMWE3MWYwYmIyOGQ2MDRkM2VmNzk3NjM3NzViKS4gPCEtLSBwc2UtcHI6emlvYml0L1BTRS1FbWFpbC1DbGllbnQjMyAtLT4KCiMjIDIuMTguMiAoMjAyNi0xMC0wNikKCi0gT3BlbmluZyBhIGAucHNlYCBmaWxlIHJlcXVlc3RzIHRoZSBleGlzdGluZyBQV0Egd2luZG93IHdpdGhvdXQgcmVsb2FkaW5nIGl0IG9uIGJyb3dzZXJzIHN1cHBvcnRpbmcgdGhlIExhdW5jaCBIYW5kbGVyIEFQSS4gTXVsdGlwbGUgZmlsZXMgb3BlbmVkIHRvZ2V0aGVyIHNoYXJlIG9uZSB3aW5kb3cuCi0gQSBuZXcgZmlsZS1sYXVuY2ggd2luZG93IGdvZXMgZGlyZWN0bHkgdG8gaXRzIGxvY2FsIGZpbGVzLiBTdGFydHVwIGZvbGRlci9tZXNzYWdlIHN5bmNpbmcsIHF1ZXVlZCBtYWlsYm94IHdvcmssIHBvbGxpbmcsIGFuZCBtZXNzYWdlIHByZWZldGNoIHN0YXkgcGF1c2VkIHVudGlsIE9wZW4gbWFpbGJveCBvciBSZWZyZXNoIGlzIGNob3Nlbi4gUGFzc3dvcmQgc2lnbi1pbiBwcmVzZXJ2ZXMgdGhpcyBiZWhhdmlvci4KLSBGb2xkZXIgY2xlYW51cCBub3cgc2hvd3MgYSBwcm9ncmVzcyBiYXIsIHNwaW5uZXIsIHByb2Nlc3NlZCBjb3VudHMsIGVzdGltYXRlZCBmaW5pc2ggdGltZSwgYW5kIENhbmNlbC4gRXN0aW1hdGVzIGFkanVzdCBhZnRlciBjb21wbGV0ZWQgYmF0Y2hlcy4gQ2FuY2VsbGF0aW9uIHN0b3BzIGZ1dHVyZSBiYXRjaGVzIGFmdGVyIHRoZSBjdXJyZW50IHJlcXVlc3QgZmluaXNoZXMgYW5kIHByZXNlcnZlcyB0aGUgcmVtYWluaW5nIHNlbGVjdGlvbiBmb3IgYSBjb25maXJtZWQgcmVzdW1lLgoKIyMjIE1lcmdlZCBjaGFuZ2VzCi0gMjAyNi0xMC0wNjogWyMyXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvcHVsbC8yKSDigJQgUmVsZWFzZSAyXC4xOFwuMjogZmFzdCBQU0UgZmlsZSBsYXVuY2hlcyBhbmQgY2FuY2VsbGFibGUgY2xlYW51cCBwcm9ncmVzcy4gQ29tbWl0IFs3ODhiZDIyXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0Lzc4OGJkMjI0ZmZjODcxMDE4YzkwNDBjNGRiMGJkNzM4ZGQ4YzU1YzUpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCMyIC0tPgoKIyMgMi4xOC4xICgyMDI2LTEwLTA2KQoKLSBBZGRlZCB0aGlzIGNoYW5nZWxvZyBhbmQgYXV0b21hdGljIG1haW50ZW5hbmNlIGFmdGVyIGV2ZXJ5IG1lcmdlIGludG8gYG1haW5gLCBpbmNsdWRpbmcgR2l0SHViIG1lcmdlLCBzcXVhc2gsIGFuZCByZWJhc2UgbWVyZ2VzLgotIEVhY2ggbWVyZ2UgcHVibGlzaGVzIGEgbmV3IGFwcCB2ZXJzaW9uIGF1dG9tYXRpY2FsbHkgaWYgaXRzIGNoYW5nZXMgZG8gbm90IGFscmVhZHkgaW5jbHVkZSBhIGhpZ2hlciB2ZXJzaW9uIG51bWJlci4KLSBUaGUgdXBkYXRlIGRpYWxvZyBwcmVzZW50cyByZWxlYXNlIG5vdGVzIGJlZm9yZSBpbnN0YWxsYXRpb24gYW5kIGFnYWluIGFmdGVyIGEgc3VjY2Vzc2Z1bCB1cGRhdGUuIE5vdGVzIGFyZSBwaW5uZWQgdG8gdGhlIHNhbWUgc291cmNlIHJldmlzaW9uIGFzIHRoZSBkb3dubG9hZGVkIFBIUCBmaWxlLgotIFRoZSBQSFAgZmlsZSBpbmNsdWRlcyBidW5kbGVkIHJlbGVhc2Ugbm90ZXMgc28gZGVwbG95bWVudCBjb250aW51ZXMgdG8gcmVxdWlyZSBvbmx5IGBpbmRleC5waHBgLgoKIyMjIFNlbnQsIGZvbGRlciBjbGVhbnVwIGFuZCBXaW5kb3dzIGZpbGVzCgotIFNlbnQtZm9sZGVyIHJvd3MgYW5kIGNhbGVuZGFyIGVudHJpZXMgc2hvdyByZWNpcGllbnQgbmFtZXMgYW5kIGFkZHJlc3Nlcywgd2l0aCBDYy9CY2MgZmFsbGJhY2sgd2hlbiBUbyBpcyBlbXB0eS4gU2VuZGVyIGRldGFpbHMgcmVtYWluIGF2YWlsYWJsZSBmb3IgcmVwbGllcyBhbmQgc2VuZGVyIGZpbHRlcmluZy4KLSBBZGRlZCBhIHJlZCBjbGVhbnVwIGJpbiBhZnRlciBlYWNoIGZvbGRlcidzIHVucmVhZCBjb3VudC4gQ2hvb3NlIG9uZSB3ZWVrLCBvbmUgbW9udGgsIHR3byBtb250aHMsIGFsbCBtZXNzYWdlcywgb3IgYSBjdXN0b20gZGF0ZTsgY3V0b2ZmIGRhdGVzIGFyZSBpbmNsdXNpdmUgYW5kIGRpc3BsYXllZCBpbiB0aGUgY29uZmlndXJlZCBhY2NvdW50IHRpbWV6b25lLgotIEZvbGRlciBjbGVhbnVwIHByZXZpZXdzIGFsbCBtYXRjaGluZyBtZXNzYWdlcyBhbmQgYWx3YXlzIHJlcXVpcmVzIHR5cGluZyBgWUVTIERFTEVURSBBTExgLiBTZXJ2ZXIgc25hcHNob3RzIGJpbmQgdGhlIG9wZXJhdGlvbiB0byB0aGUgYWNjb3VudCwgZm9sZGVyLCBzZWxlY3RlZCBtZXNzYWdlcywgYW5kIGRlc3RpbmF0aW9uOyBiYXRjaGVzIGNhbiByZXN1bWUgYWZ0ZXIgYSBmYWlsZWQgcmVxdWVzdC4KLSBDbGVhbnVwIG5vcm1hbGx5IG1vdmVzIG1lc3NhZ2VzIHRvIFRyYXNoLiBDbGVhbmluZyBUcmFzaCwgb3IgYW4gSU1BUCBhY2NvdW50IHdpdGhvdXQgYSBkZXRlY3RlZCBUcmFzaCBmb2xkZXIsIGRlbGV0ZXMgcGVybWFuZW50bHk7IHRoZSBjb25maXJtYXRpb24gZXhwbGFpbnMgd2hpY2ggb3BlcmF0aW9uIGFwcGxpZXMuCi0gQWRkZWQgYmxhY2stY2F0IGFwcGxpY2F0aW9uIGFuZCBkb2N1bWVudCBpY29ucywgYSBXaW5kb3dzIGAuaWNvYCwgcG9ydGFibGUgYC5wc2VgIGVtYWlsIGFuZCBkcmFmdCBmaWxlcywgYW5kIGxvY2FsLWZpbGUgb3BlbmluZyB3aXRoIFJlcGx5LCBSZXBseSBhbGwsIEZvcndhcmQsIGFuZCBFZGl0IGNvcHkuCi0gQWRkZWQgV2luZG93cyBhcHAgaW5zdGFsbGF0aW9uLCBgLnBzZWAgYXNzb2NpYXRpb24sIGFuZCBpY29uIHNldHVwIGluc3RydWN0aW9ucyBpbiBgUkVBRE1FLVdpbmRvd3MtUFNFLm1kYC4KCiMjIyBNZXJnZWQgY2hhbmdlcwotIDIwMjYtMTAtMDY6IFsjMV0oaHR0cHM6Ly9naXRodWIuY29tL3ppb2JpdC9QU0UtRW1haWwtQ2xpZW50L3B1bGwvMSkg4oCUIFJlbGVhc2UgMlwuMThcLjE6IFNlbnQgcmVjaXBpZW50cywgZm9sZGVyIGNsZWFudXAsIFBTRSBmaWxlcyBhbmQgdXBkYXRlIGNoYW5nZWxvZy4gQ29tbWl0IFtjYjAyZWZmXShodHRwczovL2dpdGh1Yi5jb20vemlvYml0L1BTRS1FbWFpbC1DbGllbnQvY29tbWl0L2NiMDJlZmYxNDBhYmU4MWFiM2Q1ZDhkYzBhM2Q0MGYxODkzZjhlZTUpLiA8IS0tIHBzZS1wcjp6aW9iaXQvUFNFLUVtYWlsLUNsaWVudCMxIC0tPgo=', true) ?: '';
 }
 /* PSE_EMBEDDED_CHANGELOG_END */
 
@@ -11159,6 +11647,9 @@ function pseHandleAjax(string $action, array $settings): void
   }
 
   $data = pseBody();
+  if (in_array($action, ['message', 'set_flag'], true) && isset($data['accountId']) && $data['accountId'] !== $settings['account_id']) {
+    throw new RuntimeException('The active email account changed. Reload the mailbox.');
+  }
   if (in_array($action, [
     'messages', 'calendar_month', 'message', 'forward_prepare',
     'export_pdf', 'export_eml', 'export_txt', 'export_raw_txt', 'export_word'
@@ -11537,6 +12028,11 @@ function pseHandleAjax(string $action, array $settings): void
           'complete' => true
         ]
       ]);
+      break;
+
+    case 'import_msg':
+      $uid = pseImportMsg($settings, $data);
+      pseJson(['ok' => true, 'uid' => $uid]);
       break;
 
     case 'send_message':
@@ -16848,6 +17344,10 @@ if (!headers_sent()) {
               <i class="fa-solid fa-folder-open me-2 text-pse"></i>Open .PSE file
             </button>
             <input type="file" id="localPseInput" accept=".pse,application/vnd.pse.email+json" multiple hidden>
+            <button class="btn btn-sm btn-light w-100 text-start mt-1" type="button" id="importMsg" title="Import an Outlook email into this account’s Inbox">
+              <i class="fa-solid fa-file-import me-2 text-pse"></i>Import MSG
+            </button>
+            <input type="file" id="importMsgInput" accept=".msg,application/vnd.ms-outlook" hidden>
             <div class="alert alert-info small p-2 mt-2 mb-0 d-none" id="fileLaunchMailboxHint">
               Mailbox sync is paused in this file window.
               <button class="btn btn-sm btn-outline-primary w-100 mt-2" type="button" id="startMailboxFromFile">Open mailbox</button>
@@ -18694,6 +19194,7 @@ if (!headers_sent()) {
         const request = (async () => {
           await promotePrefetchForForeground(folder, uid);
           return await api('message', {
+            accountId: initialSettings.account_id,
             folder,
             uid,
             loadRemote
@@ -19773,14 +20274,14 @@ if (!headers_sent()) {
         return syncedAt <= 0 || Date.now() - syncedAt >= mailboxCheckIntervalMs();
       }
 
-      async function selectFolder(folder) {
+      async function selectFolder(folder, openUid = '') {
         clearTimeout(searchTimer);
         searchTimer = null;
         resumePrefetch('search-typing');
         const folderId = String(folder.id);
         const synchronizeForNewMail = state.newMailFolders.has(folderId);
         const synchronizeForAge = folderCacheTooOld(folderId);
-        const synchronizeFolder = synchronizeForNewMail || synchronizeForAge;
+        const synchronizeFolder = Boolean(openUid) || synchronizeForNewMail || synchronizeForAge;
         state.folder = folder.id;
         state.folderName = folder.name;
         state.page = 1;
@@ -19816,7 +20317,15 @@ if (!headers_sent()) {
         updateMailboxViewControls();
         renderFolders();
         clearPreview();
-        if (isSinglePaneMobileActive()) setMobilePane('messages', true);
+        if (openUid) {
+          const view = ++state.messageRequestSerial;
+          invalidateMessageListCacheForFolder(folderId);
+          state.messages = [];
+          await openMessage(openUid);
+          if (state.folder !== folder.id || state.selectedUid !== openUid || state.messageRequestSerial !== view) return;
+        } else if (isSinglePaneMobileActive()) {
+          setMobilePane('messages', true);
+        }
         await loadMessages(
           1,
           true,
@@ -21766,7 +22275,6 @@ if (!headers_sent()) {
           state.selectedUid = uid;
           renderMessages();
           const listMessage = state.messages.find(message => message.uid === uid);
-          const wasUnread = Boolean(listMessage && !listMessage.seen);
           const cacheKey = messageDetailsCacheKey(requestedFolder, uid, loadRemote);
           let message = state.messageDetailsCache.get(cacheKey);
           if (!message) {
@@ -21791,6 +22299,7 @@ if (!headers_sent()) {
             message.timestamp = Number(listMessage.timestamp);
             state.messageDetailsCache.set(cacheKey, message);
           }
+          const wasUnread = listMessage ? !listMessage.seen : message.seen === false;
           message.seen = true;
           state.currentMessage = message;
           updateSameSenderFilterButton();
@@ -21812,6 +22321,7 @@ if (!headers_sent()) {
           // UI is already updated locally; synchronize the server in parallel.
           if (wasUnread) {
             api('set_flag', {
+              accountId: initialSettings.account_id,
               folder: requestedFolder,
               uid,
               flag: '\\Seen',
@@ -25523,6 +26033,65 @@ if (!headers_sent()) {
       $('#localPseReply').addEventListener('click', () => actOnLocalPse('reply'));
       $('#localPseReplyAll').addEventListener('click', () => actOnLocalPse('replyAll'));
       $('#localPseForward').addEventListener('click', () => actOnLocalPse('forward'));
+
+      $('#importMsg').addEventListener('click', () => $('#importMsgInput').click());
+      $('#importMsgInput').addEventListener('change', async event => {
+        const file = event.target.files[0];
+        event.target.value = '';
+        const button = $('#importMsg');
+        if (!file || button.disabled) return;
+        if (!/\.msg$/i.test(file.name) || !file.size || file.size > <?= PSE_MAX_ATTACHMENT_BYTES ?>) {
+          toast('Choose an Outlook .msg file up to 15 MB.', 'warning');
+          return;
+        }
+        button.disabled = true;
+        try {
+          const accountId = initialSettings.account_id;
+          const account = initialSettings.account_name || initialSettings.from_email || 'this account';
+          const choice = await Swal.fire({
+            titleText: 'Import MSG',
+            text: `Import “${file.name}” into the Inbox of ${account}?`,
+            showCancelButton: true, confirmButtonText: 'Import to Inbox'
+          });
+          if (!choice.isConfirmed) return;
+          const operation = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+          const form = new FormData();
+          form.set('accountId', accountId);
+          form.set('operation', operation);
+          if (window.crypto?.subtle && file.size > <?= PSE_ATTACHMENT_CHUNK_BYTES ?>) {
+            const [upload] = await uploadComposeAttachments([file], 'Import MSG — ');
+            form.set('uploadId', upload.uploadId);
+          } else {
+            form.set('msg', file);
+          }
+          let {uid} = await api('import_msg', form, {spinnerText: 'Importing Outlook email into Inbox…'});
+          // The receipt lets late IMAP updates be checked without uploading or appending again.
+          for (const delay of [250, 750, 1500]) {
+            if (uid) break;
+            await new Promise(resolve => setTimeout(resolve, delay));
+            try {
+              ({uid} = await api('import_msg', {accountId, operation}, {spinnerText: 'Opening imported email…'}));
+            } catch (lookupError) {
+              console.warn('Unable to locate the saved MSG.', lookupError);
+              break;
+            }
+          }
+          if (!uid) {
+            toast('Email saved in Inbox. Its mailbox ID is unavailable, so PSE could not open it automatically.', 'warning');
+            return;
+          }
+          toast('Email imported into Inbox.');
+          if (!state.mailboxStarted || mailboxStartupPromise) await startApplicationMailbox(false, false);
+          const inbox = state.folders.find(folder => folder.special === 'inbox') || {id: 'INBOX', name: 'Inbox'};
+          if (initialSettings.account_type === 'gmail') invalidateMessageListCacheForFolder('ALL');
+          await selectFolder(inbox, String(uid));
+        } catch (error) {
+          handleError(error);
+        } finally {
+          updateImageProgress(0, '');
+          button.disabled = false;
+        }
+      });
       $('#downloadComposePse').addEventListener('click', downloadComposePse);
       document.addEventListener('hidden.bs.modal', () => {
         if (localPsePendingDisplay && !$('.modal.show')) showLocalPseFiles();
@@ -27297,7 +27866,7 @@ if (!headers_sent()) {
         }, 700);
       }
 
-      async function startApplicationMailbox(hardRefresh = false) {
+      async function startApplicationMailbox(hardRefresh = false, reloadMessages = true) {
         if (mailboxStartupPromise) return mailboxStartupPromise;
         if (state.mailboxStarted && !hardRefresh) return;
         state.mailboxStarted = true;
@@ -27311,7 +27880,7 @@ if (!headers_sent()) {
         $('#fileLaunchMailboxHint')?.classList.add('d-none');
         scheduleApplicationUpdateStartup();
         mailboxStartupPromise = (async () => {
-          await loadFolders(true, true, hardRefresh);
+          await loadFolders(reloadMessages, reloadMessages, hardRefresh);
           window.setTimeout(pollFolderStatus, 5000);
         })();
         try {

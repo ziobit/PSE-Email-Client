@@ -4,6 +4,11 @@ Single-file PHP email client for IMAP/SMTP and Google OAuth2/Gmail API accounts.
 
 Deploy `index.php` on your PHP web server and open it to configure the application. The file serves its own PWA manifest, service worker, and embedded icons. PHP 7.4+ and OpenSSL/JSON are required; regular mail accounts also require PHP IMAP. Gmail needs cURL or HTTPS URL access. Downloading attachment ZIPs requires PHP ZIP.
 
+## Changes in 2.18.12
+
+- **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox and immediately opens the imported copy in the reading pane. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
+- MSG import uses 64-bit PHP. Enable iconv or mbstring for non-ASCII mail. Contacts, calendar items, protected messages, linked or OLE attachments, and compressed-RTF-only bodies produce an explanation before any mailbox write.
+
 ## Changes in 2.18.11
 
 - Expand **Space used** in the left column and press **Clean** next to an account to search that account across every folder, including Spam and Trash. This does not change your active account. Size presets are 1, 5, 10, 20 and 50 MB, with a custom size; 1 MB is 1,048,576 bytes and matches must be strictly larger. Gmail reports an estimated message size.
