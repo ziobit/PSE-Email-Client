@@ -25,9 +25,23 @@ function pseGoogleApi($settings, $method, $path, $query, $data) {
 function pseBase64UrlEncode($bytes) { return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '='); }
 function pseOpenImap($settings, $folder) { check($folder === 'INBOX', 'IMAP opened wrong folder'); return 'imap'; }
 function pseImapBase($settings) { return '{fixture}'; }
+const FT_UID = 1;
+$inbox = [8 => "Message-ID: <fixture@example.test>\r\n"];
+$visible = true;
+function imap_num_msg($imap) { return count($GLOBALS['inbox']); }
+function imap_uid($imap, $seq) { return array_keys($GLOBALS['inbox'])[$seq - 1]; }
+function imap_ping($imap) { return true; }
+function imap_fetchheader($imap, $uid, $flags) {
+  check($flags === FT_UID, 'Header lookup uses a UID');
+  return $GLOBALS['inbox'][$uid];
+}
 function imap_append($imap, $folder, $raw, $flags, $date) {
   global $writes;
   $writes[] = [$folder, $raw, $flags, $date];
+  if ($GLOBALS['visible']) {
+    $GLOBALS['inbox'][42] = explode("\r\n\r\n", $raw, 2)[0] . "\r\n";
+    $GLOBALS['inbox'][43] = "Message-ID: <fixture@example.test>\r\nSubject: Fixture subject\r\n";
+  }
   return true;
 }
 function imap_close($imap) {}
@@ -70,16 +84,27 @@ try {
   pseEnsureDirectory(pseAttachmentUploadDirectory('fixture'));
   file_put_contents(pseAttachmentUploadDirectory('fixture') . '/000000.part', $file);
   $manifest = ['totalChunks' => 1, 'sha256' => hash('sha256', $file)];
-  pseImportMsg($settings, $request);
-  pseImportMsg($settings, $request);
+  check(pseImportMsg($settings, $request) === 'fixture-id', 'Gmail returns the inserted ID for opening');
+  check(pseImportMsg($settings, $request) === 'fixture-id', 'A replay returns the same Gmail ID');
   check(count($writes) === 1, 'Retry must not duplicate the import');
   [$method, $path, $query, $data] = $writes[0];
   check($method === 'POST' && $path === 'messages' && $query === ['internalDateSource' => 'dateHeader'], 'Gmail insert endpoint');
   check($data['labelIds'] === ['INBOX', 'UNREAD'], 'Gmail destination and flag');
   check(strpos(base64_decode(strtr($data['raw'], '-_', '+/')), 'forward.eml') !== false, 'Gmail receives the complete converted email');
   $settings['account_type'] = 'imap';
-  pseAppendImportedMsg($settings, $message);
-  check($writes[1] === ['{fixture}INBOX', $raw, '', '01-Dec-2026 01:00:00 +0000'], 'IMAP folder, bytes, flags and internal date');
+  $saved = pseAppendImportedMsg($settings, $message);
+  check($saved['uid'] === '42', 'Open the imported copy when concurrent deliveries have the same subject and Message-ID');
+  check($writes[1] === ['{fixture}INBOX', 'X-PSE-Import-ID: ' . $saved['marker'] . "\r\n" . $raw, '', '01-Dec-2026 01:00:00 +0000'], 'IMAP destination, marker, bytes, flags and date');
+
+  $visible = false;
+  $request['operation'] = str_repeat('c', 32);
+  pseEnsureDirectory(pseAttachmentUploadDirectory('fixture'));
+  file_put_contents(pseAttachmentUploadDirectory('fixture') . '/000000.part', $file);
+  check(pseImportMsg($settings, $request) === '', 'A delayed UID still records a successful append');
+  $inbox[44] = explode("\r\n\r\n", $writes[2][1], 2)[0] . "\r\n";
+  unset($request['uploadId']);
+  check(pseImportMsg($settings, $request) === '44', 'Resolve the delayed UID without uploading again');
+  check(pseImportMsg($settings, $request) === '44' && count($writes) === 3, 'A replay uses the saved UID and never appends again');
   echo "Outlook MSG conversion, import, account isolation and retry checks passed.\n";
 } finally {
   if (is_dir(PSE_UPLOAD_DIR)) pseDeleteDirectoryTree(PSE_UPLOAD_DIR);

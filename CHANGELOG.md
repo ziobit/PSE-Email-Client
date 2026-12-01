@@ -4,7 +4,7 @@ Release notes are shown when checking for an update and after an update is insta
 
 ## 2.18.12 (2026-12-01)
 
-- **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
+- **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox and immediately opens the imported copy in the reading pane. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
 
 ## 2.18.11 (2026-10-12)
 
