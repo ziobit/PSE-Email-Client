@@ -6,6 +6,9 @@ Release notes are shown when checking for an update and after an update is insta
 
 - **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox and immediately opens the imported copy in the reading pane. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
 
+### Merged changes
+- 2026-12-01: [#12](https://github.com/ziobit/PSE-Email-Client/pull/12) — Add Import MSG to the PSE Email sidebar \(2\.18\.12\). Commit [bde7c6a](https://github.com/ziobit/PSE-Email-Client/commit/bde7c6ab1947023d9558ebee2a2a87d9907ce525). <!-- pse-pr:ziobit/PSE-Email-Client#12 -->
+
 ## 2.18.11 (2026-10-12)
 
 - Each account under Space used has a Clean button. Account cleanup previews email larger than 1, 5, 10, 20 or 50 MB, or a custom size, across all folders including Spam and Trash.
