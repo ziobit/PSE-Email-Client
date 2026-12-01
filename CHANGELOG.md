@@ -2,6 +2,10 @@
 
 Release notes are shown when checking for an update and after an update is installed. Dates in automatically recorded merge entries use UTC. The repository keeps the complete history; the single PHP file bundles the latest notes for offline use.
 
+## 2.18.12 (2026-12-01)
+
+- **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
+
 ## 2.18.11 (2026-10-12)
 
 - Each account under Space used has a Clean button. Account cleanup previews email larger than 1, 5, 10, 20 or 50 MB, or a custom size, across all folders including Spam and Trash.
