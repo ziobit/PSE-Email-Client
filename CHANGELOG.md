@@ -2,6 +2,12 @@
 
 Release notes are shown when checking for an update and after an update is installed. Dates in automatically recorded merge entries use UTC. The repository keeps the complete history; the single PHP file bundles the latest notes for offline use.
 
+## 2.18.13 (2026-12-02)
+
+### Merged changes
+
+- 2026-12-02: [#13](https://github.com/ziobit/PSE-Email-Client/pull/13) — Open Outlook MSG files from Windows Explorer in PSE 2\.18\.13. Commit [11cce77](https://github.com/ziobit/PSE-Email-Client/commit/11cce773d344a8e93a856e75b49b3fb32902fa33). <!-- pse-pr:ziobit/PSE-Email-Client#13 -->
+
 ## 2.18.12 (2026-12-01)
 
 - **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox and immediately opens the imported copy in the reading pane. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.
