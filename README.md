@@ -4,6 +4,10 @@ Single-file PHP email client for IMAP/SMTP and Google OAuth2/Gmail API accounts.
 
 Deploy `index.php` on your PHP web server and open it to configure the application. The file serves its own PWA manifest, service worker, and embedded icons. PHP 7.4+ and OpenSSL/JSON are required; regular mail accounts also require PHP IMAP. Gmail needs cURL or HTTPS URL access. Downloading attachment ZIPs requires PHP ZIP.
 
+## Changes in 2.18.13
+
+- Double-click an Outlook `.msg` in Windows File Explorer to open it with the installed PSE app. Confirm the destination Inbox and PSE opens the imported message. Reopening the same file reuses that account’s imported copy. See the [Windows setup and manifest refresh instructions](README-Windows-PSE.md#refresh-an-existing-installation-and-associate-msg).
+
 ## Changes in 2.18.12
 
 - **Import MSG** in the left pane saves an Outlook email in the active account’s Inbox and immediately opens the imported copy in the reading pane. It preserves message dates, recipients, plain-text and HTML bodies, file attachments, and attached emails. The limit is 15 MB per MSG.

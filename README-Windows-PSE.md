@@ -1,6 +1,6 @@
-# Open PSE email files from Windows
+# Open PSE and Outlook MSG files from Windows
 
-PSE now registers `.pse` as an installed web app file type. Double-clicking a PSE file can open the actual file in PSE, where you can read it, reply, reply to all, forward its embedded attachments, or edit a copy. No Windows executable or local helper is required.
+The installed PSE web app handles `.msg` and `.pse` files. Opening an Outlook MSG asks for confirmation before importing it into the current account’s Inbox. Double-clicking a PSE file can open the actual file in PSE, where you can read it, reply, reply to all, forward its embedded attachments, or edit a copy. No Windows executable or local helper is required.
 
 ## Install the updated web app
 
@@ -10,6 +10,17 @@ PSE now registers `.pse` as an installed web app file type. Double-clicking a PS
 4. If PSE was installed before this update and does not appear in Windows' list for `.pse`, close its windows, uninstall that installed app from `edge://apps` or `chrome://apps`, and install it again from the same updated URL. Keep browser/site data if the uninstall dialog offers that choice.
 
 The browser must install PSE as an app for operating-system file handling. A desktop shortcut to an ordinary website is insufficient. Installation belongs to a particular browser profile and a particular PSE URL.
+
+## Refresh an existing installation and associate MSG
+
+1. Deploy version 2.18.13 or later at the same HTTPS URL. Open PSE in the Edge or Chrome profile that installed it and check the version in the footer.
+2. Open the installed app, close all its windows, and reopen it so the browser can apply the new manifest. If PSE is still missing from the Windows app choices, restart the installing browser and repeat. If needed, reinstall from the same URL and profile, keeping site data when prompted.
+3. In **Windows Settings → Apps → Default apps**, search for `.msg`, select the extension, and choose **PSE Email** (or your configured app title). You can also right-click an MSG in Explorer and choose **Open with → Choose another app → PSE Email → Always**. Each extension has its own default.
+4. Double-click a test MSG. Allow the browser’s file-opening permission if asked, sign in if prompted, and review the file name and account in **Import MSG**. **Import to Inbox** opens the saved email in the reading pane. **Cancel** skips that file without uploading it.
+
+Explorer can send several files to the same window. PSE asks about each MSG in turn and opens any portable PSE files from that batch together in the local viewer. On the password screen it can retain up to 20 handles for 15 minutes. If storage is unavailable, sign in and open the files again.
+
+For imports made over HTTPS starting in 2.18.13, PSE remembers the file content hash and the imported message ID per account. Opening the same bytes again, even under a different name, reuses the original import. Another account can import its own copy. If the original IMAP copy has left the Inbox, PSE reports that it cannot find it there. Imports made before this version have no content receipt. The sidebar’s **Import MSG** picker is also available in a regular browser tab.
 
 ## Set the default for all `.pse` files
 
@@ -94,13 +105,15 @@ Keep the ICO at that path. If Explorer retains an old cached icon, sign out of W
 - Received-message exports preserve From, To, Cc, Bcc, Reply-To, subject, date, body and embedded attachment bytes. Forward retains the attachment bytes; Reply uses Reply-To when present.
 - A saved message or draft is a single self-contained `.pse` file. All attachments are stored inside it; copying or sending the file needs no separate attachment files or folder.
 - Export fails if an attachment cannot be downloaded. Server cache links are never substituted for embedded attachments. External images are blocked; available inline email images are included among the attachments.
-- Opening a local file reads it in the browser. The original file is unchanged. Editing, saving a draft or sending can upload content to the configured PSE server/account through the existing workflows.
+- Opening a portable `.pse` file reads it in the browser. The original file is unchanged. Editing, saving a draft or sending can upload content to the configured PSE server/account through the existing workflows.
 - If the application password is required, the launch handle is retained locally for up to 15 minutes through the sign-in reload when browser storage supports it. Otherwise the sign-in page tells you to double-click the file again after signing in.
-- Each file is limited to 24 MB including JSON/base64 encoding, with a combined 15 MB attachment limit. One window accepts up to 20 files and 48 MB total.
+- Each portable `.pse` file is limited to 24 MB including JSON/base64 encoding, with a combined 15 MB attachment limit. One window accepts up to 20 files and 48 MB total.
 - Reply and Forward use the currently selected account and still require a working server/account connection. The service worker does not provide an offline copy of the app or mailbox.
 - Windows file-type registration and icons depend on desktop browser/OS support and policy. Mobile browsers and Firefox may require the manual file picker. Renaming an `.eml` or arbitrary JSON file to `.pse` does not convert it into a PSE email.
 
 ## Primary documentation
+
+- [Desktop PWA manifest updates](https://web.dev/learn/pwa/update)
 
 - [Microsoft Edge: Handle files in a PWA](https://learn.microsoft.com/en-us/microsoft-edge/progressive-web-apps/how-to/handle-files)
 - [Chrome: Let installed web applications be file handlers](https://developer.chrome.com/docs/capabilities/web-apis/file-handling)

@@ -71,6 +71,7 @@ register_shutdown_function(function (): void {
   check(($handler['launch_type'] ?? '') === 'single-client', 'Opening several files uses one launch.');
   check(($handler['action'] ?? '') === '/mail/pse.php?open_pse=1', 'File launches retain the explicit fast-start URL.');
   check(($handler['accept']['application/vnd.pse.email+json'] ?? []) === ['.pse'], 'The portable-email association remains registered.');
+  check(($handler['accept']['application/vnd.ms-outlook'] ?? []) === ['.msg'], 'Explorer can select PSE for Outlook MSG files.');
   check(($handler['icons'][0]['src'] ?? '') === '/mail/pse.php?pwa=cat-icon&size=192', 'Document launches retain the black-cat icon.');
   check(($manifest['name'] ?? '') === 'Personal Mail', 'The configured app name remains intact.');
   echo "PWA launch manifest fixtures passed.\n";

@@ -1,6 +1,6 @@
 <?php
 /*
- * PSE Email (PSE), release v2.18.12
+ * PSE Email (PSE), release v2.18.13
  * Single-file PHP email client with IMAP/SMTP and Google OAuth2/Gmail API accounts.
  * Includes EML/TXT/Word/PDF/image exports, read-time contact suggestions and lazy attachments.
  *
@@ -16,7 +16,7 @@
 declare(strict_types=1);
 
 const PSE_NAME = 'PSE Email';
-const PSE_VERSION = '2.18.12';
+const PSE_VERSION = '2.18.13';
 const PSE_DATA_DIR = __DIR__ . '/pse_data';
 const PSE_SETTINGS_FILE = PSE_DATA_DIR . '/settings.json';
 const PSE_CONTACTS_FILE = PSE_DATA_DIR . '/contacts.json';
@@ -8511,6 +8511,11 @@ function pseMsgMessage(PseMsgStorage $storage, int $entryId, string $hash, int $
   return ['raw' => $raw, 'timestamp' => $timestamp, 'seen' => (bool)($number($values, 0x0e070003, 1) & 1)];
 }
 
+function pseHasMsgImportMarker($header, string $marker): bool
+{
+  return is_string($header) && (bool)preg_match('/^X-PSE-Import-ID:[ \t]*' . preg_quote($marker, '/') . '[ \t]*\r?$/mi', $header);
+}
+
 function pseImportedImapUid($imap, int $firstUid, string $marker): string
 {
   // PHP's IMAP APPEND returns a boolean. Verify the unique marker on the new
@@ -8522,7 +8527,7 @@ function pseImportedImapUid($imap, int $firstUid, string $marker): string
     if ($uid === 0) continue;
     if ($uid < $firstUid) break;
     $header = imap_fetchheader($imap, $uid, FT_UID);
-    if (is_string($header) && preg_match('/^X-PSE-Import-ID:[ \t]*' . preg_quote($marker, '/') . '[ \t]*\r?$/mi', $header)) {
+    if (pseHasMsgImportMarker($header, $marker)) {
       return (string)$uid;
     }
   }
@@ -8560,36 +8565,62 @@ function pseAppendImportedMsg(array $settings, array $message): array
   }
 }
 
-function pseImportMsg(array $settings, array $data): string
+function pseSavedMsgUid(array $settings, array $saved, string $receipt, bool $verifyUid): string
+{
+  if (empty($saved['done'])) throw new RuntimeException('The previous import may have reached the mailbox. Check Inbox before importing this file again.');
+  if (!empty($saved['marker']) && !pseIsGmailAccount($settings) && ($verifyUid || empty($saved['uid']))) {
+    $imap = pseOpenImap($settings, 'INBOX');
+    try {
+      if (empty($saved['uid'])) {
+        $saved['uid'] = pseImportedImapUid($imap, (int)$saved['firstUid'], $saved['marker']);
+        if ($saved['uid'] !== '') pseWriteJson($receipt, $saved);
+      } else {
+        // The message may have moved or the server may have reassigned Inbox UIDs.
+        $header = imap_fetchheader($imap, (int)$saved['uid'], FT_UID);
+        if (!pseHasMsgImportMarker($header, $saved['marker'])) {
+          throw new RuntimeException('This MSG was already imported. Its copy could not be found in the original Inbox.');
+        }
+      }
+    } finally {
+      imap_close($imap);
+    }
+  }
+  return (string)($saved['uid'] ?? '');
+}
+
+function pseImportMsg(array $settings, array $data): ?string
 {
   if (empty($data['accountId']) || $data['accountId'] !== $settings['account_id']) {
     throw new RuntimeException('The active email account changed. Open Import MSG again.');
   }
   $operation = (string)($data['operation'] ?? '');
-  if (!preg_match('/^[0-9a-f]{32}$/D', $operation)) throw new RuntimeException('Invalid MSG import request.');
-  pseEnsureStorage();
-  // Keep a short-lived per-operation receipt under the normal upload expiry policy.
+  if (!preg_match('/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/D', $operation)) throw new RuntimeException('Invalid MSG import request.');
+  $byContent = strlen($operation) === 64;
   $dir = PSE_UPLOAD_DIR . '/msg-' . hash('sha256', $settings['account_id'] . ':' . $operation);
-  pseEnsureDirectory($dir);
-  $lock = fopen($dir . '/import.lock', 'c+');
+  $pending = $dir . '/receipt.json';
+  // Completed content-based receipts outlive upload cleanup. Pending/legacy operations still expire.
+  $receipt = $byContent
+    ? PSE_DATA_DIR . '/msg-imports/' . hash('sha256', $settings['account_id']) . '/' . $operation . '.json'
+    : $pending;
+  $lookupOnly = ($data['lookupOnly'] ?? false) === true;
+  if ($lookupOnly && !is_file($receipt) && !is_file($pending)) return null;
+  pseEnsureStorage();
+  pseEnsureDirectory(dirname($receipt));
+  // A durable lock must not be removed by temporary-upload cleanup while another window waits.
+  $lockPath = $byContent ? dirname($receipt) . '/' . substr($operation, 0, 2) . '.lock' : $dir . '/import.lock';
+  $lock = fopen($lockPath, 'c+');
   if (!$lock) throw new RuntimeException('Could not prepare the MSG import.');
   try {
     if (!flock($lock, LOCK_EX)) throw new RuntimeException('Could not lock this MSG import.');
-    $receipt = $dir . '/receipt.json';
-    if (is_file($receipt)) {
-      $saved = pseReadJson($receipt);
-      if (empty($saved['done'])) throw new RuntimeException('The previous import may have reached the mailbox. Check Inbox before importing this file again.');
-      if (empty($saved['uid']) && !empty($saved['marker']) && !pseIsGmailAccount($settings)) {
-        $imap = pseOpenImap($settings, 'INBOX');
-        try {
-          $saved['uid'] = pseImportedImapUid($imap, (int)$saved['firstUid'], $saved['marker']);
-          if ($saved['uid'] !== '') pseWriteJson($receipt, $saved);
-        } finally {
-          imap_close($imap);
-        }
+    if (is_file($receipt) || is_file($pending)) {
+      if (!empty($data['uploadId'])) {
+        // Another window may have finished while this one was staging the same MSG.
+        pseCleanupMessageAttachmentUploads($settings, ['attachments' => [['uploadId' => $data['uploadId']]]]);
       }
-      return (string)($saved['uid'] ?? '');
+      $saved = pseReadJson(is_file($receipt) ? $receipt : $pending);
+      return pseSavedMsgUid($settings, $saved, $receipt, $byContent);
     }
+    if ($lookupOnly) return null;
     $uploadId = (string)($data['uploadId'] ?? '');
     if ($uploadId !== '') {
       $manifest = pseAttachmentUploadManifest($settings, $uploadId, true);
@@ -8610,9 +8641,11 @@ function pseImportMsg(array $settings, array $data): string
       $bytes = file_get_contents($upload['tmp_name']);
       if ($bytes === false) throw new RuntimeException('Could not read the uploaded MSG.');
     }
+    if ($byContent && !hash_equals($operation, hash('sha256', $bytes))) throw new RuntimeException('The MSG contents changed. Open the file again.');
     $message = pseMsgConvert($bytes);
     unset($bytes);
-    pseWriteJson($receipt, ['done' => false]);
+    pseEnsureDirectory($dir);
+    pseWriteJson($pending, ['done' => false]);
     $saved = pseAppendImportedMsg($settings, $message);
     unset($message);
     // Once the provider accepted the mail, a local cache failure must not prompt a re-import.
@@ -11647,7 +11680,7 @@ function pseHandleAjax(string $action, array $settings): void
   }
 
   $data = pseBody();
-  if (in_array($action, ['message', 'set_flag'], true) && isset($data['accountId']) && $data['accountId'] !== $settings['account_id']) {
+  if (in_array($action, ['message', 'set_flag', 'upload_attachment_init'], true) && isset($data['accountId']) && $data['accountId'] !== $settings['account_id']) {
     throw new RuntimeException('The active email account changed. Reload the mailbox.');
   }
   if (in_array($action, [
@@ -14867,7 +14900,7 @@ function pseServePwaManifest(): void
     'file_handlers' => [[
       'name' => 'PSE email',
       'action' => $scriptPath . '?open_pse=1',
-      'accept' => ['application/vnd.pse.email+json' => ['.pse']],
+      'accept' => ['application/vnd.pse.email+json' => ['.pse'], 'application/vnd.ms-outlook' => ['.msg']],
       'launch_type' => 'single-client',
       'icons' => [[
         'src' => $scriptPath . '?pwa=cat-icon&size=192',
@@ -17036,13 +17069,15 @@ if (!headers_sent()) {
       const authenticated = <?= !empty($pseAuthenticated) && empty($pseBootError) ? 'true' : 'false' ?>;
       let fileLaunch = new URLSearchParams(location.search).get('open_pse') === '1';
       let connected = false;
+      let waitingForLogin = !authenticated;
       let receiver = null;
       let queued = [];
+      const outstanding = new Set();
       let retention = Promise.resolve();
       const databaseName = 'pse-file-launch-' + location.pathname;
-      const markFileLaunch = () => {
+      const markFileLaunch = (beforeLogin = false) => {
         fileLaunch = true;
-        if (!authenticated || !connected) {
+        if (beforeLogin || !authenticated || !connected) {
           // Keep the fast path through an application-password reload.
           try {
             const url = new URL(location.href);
@@ -17056,7 +17091,7 @@ if (!headers_sent()) {
         pendingKey = sessionStorage.getItem('pse_pending_launch_key') || `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         sessionStorage.setItem('pse_pending_launch_key', pendingKey);
       } catch (error) {
-        // Without per-window persistence, ask users to reopen after signing in.
+        pendingKey = '';
       }
       const withStore = callback => new Promise((resolve, reject) => {
         if (!window.indexedDB) return reject(new Error('Pending file storage is unavailable.'));
@@ -17089,6 +17124,7 @@ if (!headers_sent()) {
         }
         if (element) element.textContent = message;
       };
+      let overflow = false;
       const retain = () => {
         retention = retention.then(() => withStore((store, done) => {
           if (!pendingKey) throw new Error('Per-window storage is unavailable.');
@@ -17099,12 +17135,12 @@ if (!headers_sent()) {
             if (Date.now() - Number(cursor.value.createdAt || 0) >= 900000) cursor.delete();
             cursor.continue();
           };
-          store.put({createdAt: Date.now(), files: queued.slice(0, 20)}, pendingKey);
+          store.put({createdAt: Date.now(), files: queued.slice()}, pendingKey);
           done(true);
         })).then(() => {
-          hint('Your PSE file is waiting. Sign in to open it.');
+          hint(overflow ? 'Sign in to open the first 20 files. Open the remaining files again after signing in.' : 'Your email files are waiting. Sign in to open them.');
         }).catch(() => {
-          hint('Sign in, then double-click your PSE file again to open it. This browser could not retain the pending file.');
+          hint('Sign in, then open your email files again. This browser could not retain the pending files.');
         });
         return retention;
       };
@@ -17112,21 +17148,42 @@ if (!headers_sent()) {
         if (!receiver || !queued.length) return;
         const files = queued;
         queued = [];
-        await receiver(files);
+        files.forEach(file => outstanding.add(file));
+        try {
+          await receiver(files);
+        } finally {
+          files.forEach(file => outstanding.delete(file));
+        }
       };
       if ('launchQueue' in window && typeof window.launchQueue.setConsumer === 'function') {
         window.launchQueue.setConsumer(async params => {
           const files = Array.from(params.files || []).filter(file => file && typeof file.getFile === 'function');
           if (!files.length) return;
           markFileLaunch();
-          queued.push(...files);
-          if (receiver) await drain();
-          else if (!authenticated) await retain();
+          if (!waitingForLogin) queued = queued.concat(files);
+          else {
+            const available = 20 - queued.length;
+            queued.push(...files.slice(0, available));
+            if (files.length > available) overflow = true;
+          }
+          if (waitingForLogin) await retain();
+          else if (receiver) await drain();
         });
       }
       return {
         isFileLaunch: () => fileLaunch,
         whenStored: () => retention,
+        handled: file => outstanding.delete(file),
+        retainForLogin: () => {
+          if (waitingForLogin) return retention;
+          const remaining = [...outstanding, ...queued];
+          if (!remaining.length) return;
+          waitingForLogin = true;
+          markFileLaunch(true);
+          overflow = remaining.length > 20;
+          queued = remaining.slice(0, 20);
+          return retain();
+        },
         connect: async callback => {
           receiver = callback;
           // Handles already delivered by the OS can open without waiting for storage.
@@ -18744,6 +18801,7 @@ if (!headers_sent()) {
             throw invalidResponseError;
           }
           if (result.authRequired) {
+            await window.pseFileLaunch?.retainForLogin();
             location.reload();
             throw new Error('Authentication required.');
           }
@@ -24987,6 +25045,7 @@ if (!headers_sent()) {
             String(previous.sha256 || '') === sha256 &&
             Number(previous.totalChunks) === totalChunks;
           const initialized = await api('upload_attachment_init', {
+            accountId: initialSettings.account_id,
             uploadId: canResume ? String(previous.uploadId || '') : '',
             name,
             type,
@@ -26034,37 +26093,47 @@ if (!headers_sent()) {
       $('#localPseReplyAll').addEventListener('click', () => actOnLocalPse('replyAll'));
       $('#localPseForward').addEventListener('click', () => actOnLocalPse('forward'));
 
-      $('#importMsg').addEventListener('click', () => $('#importMsgInput').click());
-      $('#importMsgInput').addEventListener('change', async event => {
-        const file = event.target.files[0];
-        event.target.value = '';
-        const button = $('#importMsg');
-        if (!file || button.disabled) return;
+      let incomingEmailFiles = Promise.resolve();
+
+      async function importOutlookFile(file) {
         if (!/\.msg$/i.test(file.name) || !file.size || file.size > <?= PSE_MAX_ATTACHMENT_BYTES ?>) {
           toast('Choose an Outlook .msg file up to 15 MB.', 'warning');
           return;
         }
+        const button = $('#importMsg');
         button.disabled = true;
         try {
           const accountId = initialSettings.account_id;
           const account = initialSettings.account_name || initialSettings.from_email || 'this account';
+          // A file launch can arrive while another confirmation or the composer has focus.
+          while ($('.modal.show') || (Swal.isVisible() && !Swal.getPopup()?.classList.contains('swal2-toast'))) {
+            await new Promise(resolve => setTimeout(resolve, 150));
+          }
           const choice = await Swal.fire({
             titleText: 'Import MSG',
             text: `Import “${file.name}” into the Inbox of ${account}?`,
             showCancelButton: true, confirmButtonText: 'Import to Inbox'
           });
           if (!choice.isConfirmed) return;
-          const operation = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
-          const form = new FormData();
-          form.set('accountId', accountId);
-          form.set('operation', operation);
-          if (window.crypto?.subtle && file.size > <?= PSE_ATTACHMENT_CHUNK_BYTES ?>) {
-            const [upload] = await uploadComposeAttachments([file], 'Import MSG — ');
-            form.set('uploadId', upload.uploadId);
-          } else {
-            form.set('msg', file);
+          const byContent = Boolean(window.crypto?.subtle);
+          const operation = byContent ? await sha256Blob(file) :
+            Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+          let uid = null;
+          if (byContent) {
+            ({uid} = await api('import_msg', {accountId, operation, lookupOnly: true}, {spinnerText: 'Checking for an existing import…'}));
           }
-          let {uid} = await api('import_msg', form, {spinnerText: 'Importing Outlook email into Inbox…'});
+          if (uid === null) {
+            const form = new FormData();
+            form.set('accountId', accountId);
+            form.set('operation', operation);
+            if (byContent && file.size > <?= PSE_ATTACHMENT_CHUNK_BYTES ?>) {
+              const [upload] = await uploadComposeAttachments([file], 'Import MSG — ');
+              form.set('uploadId', upload.uploadId);
+            } else {
+              form.set('msg', file);
+            }
+            ({uid} = await api('import_msg', form, {spinnerText: 'Importing Outlook email into Inbox…'}));
+          }
           // The receipt lets late IMAP updates be checked without uploading or appending again.
           for (const delay of [250, 750, 1500]) {
             if (uid) break;
@@ -26080,23 +26149,57 @@ if (!headers_sent()) {
             toast('Email saved in Inbox. Its mailbox ID is unavailable, so PSE could not open it automatically.', 'warning');
             return;
           }
-          toast('Email imported into Inbox.');
+
           if (!state.mailboxStarted || mailboxStartupPromise) await startApplicationMailbox(false, false);
           const inbox = state.folders.find(folder => folder.special === 'inbox') || {id: 'INBOX', name: 'Inbox'};
           if (initialSettings.account_type === 'gmail') invalidateMessageListCacheForFolder('ALL');
           await selectFolder(inbox, String(uid));
-        } catch (error) {
-          handleError(error);
         } finally {
           updateImageProgress(0, '');
           button.disabled = false;
         }
+      }
+
+      // Explorer can deliver another launch while the previous confirmation is still on screen.
+      // Keep one queue for picker and OS deliveries; open a batch of portable messages together.
+      function queueEmailFiles(files) {
+        const incoming = Array.from(files);
+        incomingEmailFiles = incomingEmailFiles.then(async () => {
+          const portable = [];
+          for (const source of incoming) {
+            if (/\.pse$/i.test(source.name)) {
+              portable.push(source);
+              continue;
+            }
+            try {
+              if (/\.msg$/i.test(source.name)) {
+                const file = typeof source.getFile === 'function' ? await source.getFile() : source;
+                await importOutlookFile(file);
+              } else {
+                toast('Choose an Outlook .msg or portable .pse email file.', 'warning');
+              }
+            } catch (error) {
+              handleError(error);
+            } finally {
+              window.pseFileLaunch?.handled(source);
+            }
+          }
+          if (portable.length) await queueLocalPseFiles(portable);
+        }).catch(handleError);
+        return incomingEmailFiles;
+      }
+
+      $('#importMsg').addEventListener('click', () => $('#importMsgInput').click());
+      $('#importMsgInput').addEventListener('change', event => {
+        const file = event.target.files[0];
+        event.target.value = '';
+        if (file) return queueEmailFiles([file]);
       });
       $('#downloadComposePse').addEventListener('click', downloadComposePse);
       document.addEventListener('hidden.bs.modal', () => {
         if (localPsePendingDisplay && !$('.modal.show')) showLocalPseFiles();
       });
-      const fileLaunchReady = window.pseFileLaunch?.connect(queueLocalPseFiles) || Promise.resolve();
+      const fileLaunchReady = window.pseFileLaunch?.connect(queueEmailFiles) || Promise.resolve();
 
       function applyPseRecord(record) {
         if (!record || record.format !== 'PSE/1' || !record.message) {

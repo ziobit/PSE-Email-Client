@@ -227,7 +227,8 @@ async function run() {
   assert.deepEqual(queuedFiles, [file], 'Handles arriving before the app is ready are drained once.');
 
   const signedOut = bridgeEnvironment({authenticated: false});
-  await signedOut.launch([file]);
+  const msg = {name: 'outlook.MSG', getFile: () => assert.fail('The bridge must retain handles without reading email contents.')};
+  await signedOut.launch([msg, file]);
   await signedOut.bridge.whenStored();
   assert.equal(signedOut.records.size, 1, 'Signed-out launches survive the password reload locally.');
   assert.equal(new URLSearchParams(signedOut.location.search).get('open_pse'), '1', 'The password reload retains the fast file-action server path.');
@@ -237,8 +238,29 @@ async function run() {
   await signedIn.bridge.connect(files => restored.push(...files));
   assert.equal(signedIn.bridge.isFileLaunch(), true, 'Restoring a retained launch suppresses mail startup even without the URL marker.');
   assert.equal(new URLSearchParams(signedIn.location.search).get('open_pse'), '1');
-  assert.deepEqual(restored, [file]);
+  assert.deepEqual(restored, [msg, file]);
   assert.equal(signedOut.records.size, 0, 'Restored handles are removed from retention storage.');
+
+  const unavailable = bridgeEnvironment({authenticated: false, blockIdb: true});
+  await unavailable.launch([msg]);
+  assert.match(unavailable.elements.get('pendingPseLaunchHint').textContent, /open your email files again/i);
+  const overflow = bridgeEnvironment({authenticated: false});
+  await overflow.launch(Array(21).fill(msg));
+  assert.equal([...overflow.records.values()][0].files.length, 20);
+  assert.match(overflow.elements.get('pendingPseLaunchHint').textContent, /first 20/);
+
+  const active = bridgeEnvironment();
+  const processing = deferred();
+  await active.bridge.connect(async () => {
+    active.bridge.handled(file); // The portable file was already handled; only the MSG needs authentication.
+    await processing.promise;
+  });
+  const interrupted = active.launch([file, msg]);
+  await active.bridge.retainForLogin();
+  assert.equal(active.location.search, '?open_pse=1');
+  assert.deepEqual(Array.from([...active.records.values()][0].files), [msg], 'Expiring a warm session retains only unprocessed handles');
+  processing.resolve();
+  await interrupted;
 
   const expired = bridgeEnvironment({session: new Map([['pse_pending_launch_key', 'expired']]), records: new Map([
     ['expired', {createdAt: Date.now() - 900001, files: [file]}]
