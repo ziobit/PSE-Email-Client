@@ -7,7 +7,8 @@ $begin = strpos($source, 'function pseEncodeHeader(');
 $end = strpos($source, 'function pseNormalizeRecipients(', $begin);
 eval(substr($source, $begin, $end - $begin));
 const PSE_MAX_ATTACHMENT_BYTES = 15728640;
-define('PSE_UPLOAD_DIR', sys_get_temp_dir() . '/pse-msg-' . bin2hex(random_bytes(8)));
+define('PSE_DATA_DIR', sys_get_temp_dir() . '/pse-msg-' . bin2hex(random_bytes(8)));
+define('PSE_UPLOAD_DIR', PSE_DATA_DIR . '/uploads');
 function check($ok, string $why): void { if (!$ok) throw new RuntimeException($why); }
 function fails(callable $call, string $expected): void {
   try { $call(); } catch (RuntimeException $error) {
@@ -54,6 +55,12 @@ function pseAttachmentUploadManifest($settings, $id, $complete) {
   global $manifest;
   check($id === 'fixture' && $complete && $settings['account_id'] === 'one', 'Staging must verify account ownership and completion');
   return $manifest;
+}
+function pseCleanupMessageAttachmentUploads($settings, $data) {
+  foreach ($data['attachments'] as $attachment) {
+    $dir = pseAttachmentUploadDirectory($attachment['uploadId']);
+    if (is_dir($dir)) pseDeleteDirectoryTree($dir);
+  }
 }
 function pseDeleteDirectoryTree($dir) {
   foreach (glob($dir . '/*') ?: [] as $f) { if (is_dir($f)) pseDeleteDirectoryTree($f); else unlink($f); }
@@ -105,7 +112,36 @@ try {
   unset($request['uploadId']);
   check(pseImportMsg($settings, $request) === '44', 'Resolve the delayed UID without uploading again');
   check(pseImportMsg($settings, $request) === '44' && count($writes) === 3, 'A replay uses the saved UID and never appends again');
+  $digest = hash('sha256', $file);
+  $lookup = ['accountId' => 'one', 'operation' => $digest, 'lookupOnly' => true];
+  check(pseImportMsg($settings, $lookup) === null, 'Checking a new MSG never writes to the mailbox');
+  $contentRequest = ['accountId' => 'one', 'operation' => $digest, 'uploadId' => 'fixture'];
+  $stage = static function () use ($file): void {
+    pseEnsureDirectory(pseAttachmentUploadDirectory('fixture'));
+    file_put_contents(pseAttachmentUploadDirectory('fixture') . '/000000.part', $file);
+  };
+  $stage();
+  fails(function () use ($settings, $contentRequest) {
+    pseImportMsg($settings, ['operation' => str_repeat('a', 64)] + $contentRequest);
+  }, 'contents changed');
+  check(count($writes) === 3, 'A digest mismatch fails before the mailbox write');
+  $visible = true;
+  // Add a new UID beyond the existing messages for the simulated append.
+  $inbox = [8 => "Message-ID: <fixture@example.test>\r\n"];
+  $stage();
+  check(pseImportMsg($settings, $contentRequest) === '42', 'An initial content-based import opens the appended mail');
+  pseDeleteDirectoryTree(PSE_UPLOAD_DIR);
+  check(pseImportMsg($settings, $lookup) === '42', 'A later launch reopens the original after upload cleanup');
+  $stage();
+  check(pseImportMsg($settings, $contentRequest) === '42' && !is_dir(pseAttachmentUploadDirectory('fixture')),
+    'A second staged upload that races the first one reuses the receipt and releases its upload');
+  check(count($writes) === 4, 'Repeated opens append exactly once');
+  $other = ['account_type' => 'imap', 'account_id' => 'two'];
+  check(pseImportMsg($other, ['accountId' => 'two'] + $lookup) === null, 'The same bytes have independent receipts in different accounts');
+  $inbox[42] = "X-PSE-Import-ID: unrelated\r\n";
+  fails(function () use ($settings, $lookup) { pseImportMsg($settings, $lookup); }, 'already imported');
+  check(count($writes) === 4, 'A reassigned IMAP UID cannot open unrelated mail or create a duplicate');
   echo "Outlook MSG conversion, import, account isolation and retry checks passed.\n";
 } finally {
-  if (is_dir(PSE_UPLOAD_DIR)) pseDeleteDirectoryTree(PSE_UPLOAD_DIR);
+  if (is_dir(PSE_DATA_DIR)) pseDeleteDirectoryTree(PSE_DATA_DIR);
 }
