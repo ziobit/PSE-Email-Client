@@ -2,6 +2,11 @@
 
 Release notes are shown when checking for an update and after an update is installed. Dates in automatically recorded merge entries use UTC. The repository keeps the complete history; the single PHP file bundles the latest notes for offline use.
 
+## 2.18.14 (2026-12-09)
+
+- Error notifications stay open until dismissed with their own close button. Informational, warning and success messages keep their existing timer.
+- Compose text and highlight colors apply at the typing cursor even when no text is selected. Existing text can still be selected and recolored.
+
 ## 2.18.13 (2026-12-02)
 
 ### Merged changes
