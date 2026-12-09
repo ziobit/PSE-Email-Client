@@ -2,6 +2,10 @@
 
 Release notes are shown when checking for an update and after an update is installed. Dates in automatically recorded merge entries use UTC. The repository keeps the complete history; the single PHP file bundles the latest notes for offline use.
 
+## 2.18.15 (2026-12-09)
+
+- Separate settings control confirmation for moving one email to Trash, moving multiple emails to Trash, and permanently deleting from Trash. All three start enabled for new and existing accounts. Dedicated cleanup safeguards are unchanged.
+
 ## 2.18.14 (2026-12-09)
 
 - Error notifications stay open until dismissed with their own close button. Informational, warning and success messages keep their existing timer.
