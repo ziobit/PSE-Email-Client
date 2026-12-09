@@ -7,6 +7,9 @@ Release notes are shown when checking for an update and after an update is insta
 - Error notifications stay open until dismissed with their own close button. Informational, warning and success messages keep their existing timer.
 - Compose text and highlight colors apply at the typing cursor even when no text is selected. Existing text can still be selected and recolored.
 
+### Merged changes
+- 2026-12-09: [#14](https://github.com/ziobit/PSE-Email-Client/pull/14) — PSE 2\.18\.14: keep errors visible and fix compose colors. Commit [aea821d](https://github.com/ziobit/PSE-Email-Client/commit/aea821d28d83b2a8f2f621e476968afc6d3aaf77). <!-- pse-pr:ziobit/PSE-Email-Client#14 -->
+
 ## 2.18.13 (2026-12-02)
 
 ### Merged changes
