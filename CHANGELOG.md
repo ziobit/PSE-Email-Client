@@ -6,6 +6,9 @@ Release notes are shown when checking for an update and after an update is insta
 
 - Separate settings control confirmation for moving one email to Trash, moving multiple emails to Trash, and permanently deleting from Trash. All three start enabled for new and existing accounts. Dedicated cleanup safeguards are unchanged.
 
+### Merged changes
+- 2026-12-09: [#15](https://github.com/ziobit/PSE-Email-Client/pull/15) — PSE 2\.18\.15: separate deletion confirmations. Commit [b555533](https://github.com/ziobit/PSE-Email-Client/commit/b5555333752727263b145c4da36c29c1bc2e5790). <!-- pse-pr:ziobit/PSE-Email-Client#15 -->
+
 ## 2.18.14 (2026-12-09)
 
 - Error notifications stay open until dismissed with their own close button. Informational, warning and success messages keep their existing timer.
