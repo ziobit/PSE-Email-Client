@@ -2,6 +2,10 @@
 
 Release notes are shown when checking for an update and after an update is installed. Dates in automatically recorded merge entries use UTC. The repository keeps the complete history; the single PHP file bundles the latest notes for offline use.
 
+## 2.18.16 (2026-12-30)
+
+- Right-click any mailbox email to access the same eight export formats as the preview toolbar, without opening or marking the email read. The clicked email is exported even if another is currently selected.
+
 ## 2.18.15 (2026-12-09)
 
 - Separate settings control confirmation for moving one email to Trash, moving multiple emails to Trash, and permanently deleting from Trash. All three start enabled for new and existing accounts. Dedicated cleanup safeguards are unchanged.
