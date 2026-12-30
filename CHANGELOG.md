@@ -6,6 +6,9 @@ Release notes are shown when checking for an update and after an update is insta
 
 - Right-click any mailbox email to access the same eight export formats as the preview toolbar, without opening or marking the email read. The clicked email is exported even if another is currently selected.
 
+### Merged changes
+- 2026-12-30: [#16](https://github.com/ziobit/PSE-Email-Client/pull/16) — PSE 2\.18\.16: export emails from their context menu. Commit [9c95b2a](https://github.com/ziobit/PSE-Email-Client/commit/9c95b2a3044829c1b23414f8579c5a44d6a68490). <!-- pse-pr:ziobit/PSE-Email-Client#16 -->
+
 ## 2.18.15 (2026-12-09)
 
 - Separate settings control confirmation for moving one email to Trash, moving multiple emails to Trash, and permanently deleting from Trash. All three start enabled for new and existing accounts. Dedicated cleanup safeguards are unchanged.
