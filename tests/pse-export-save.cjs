@@ -13,7 +13,7 @@ function block(start, end) {
   assert(first >= 0 && last > first, `Missing production block: ${start}`);
   return source.slice(first, last);
 }
-const saving = block('      function exportFileBase()', '      function normalizeAttachmentFilename(');
+const saving = block('      function exportFileBase(', '      function normalizeAttachmentFilename(');
 const portable = block('      function portablePseFilename(', "      $('#openLocalPse').addEventListener(");
 let scenarios = 0;
 
